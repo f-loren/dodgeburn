@@ -13,7 +13,7 @@ use image::{
     codecs::{jpeg::JpegEncoder, png::PngEncoder, tiff::TiffEncoder},
     imageops::{self, FilterType},
 };
-use moxcms::{ColorDateTime, ColorProfile, Layout, ToneReprCurve, TransformOptions};
+use moxcms::{ColorProfile, Layout, ToneReprCurve, TransformOptions};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -64,22 +64,21 @@ pub struct Uscita<'a> {
     pub sovrascrivi: bool,
 }
 
-/// Profilo ICC da incorporare. moxcms ci scrive l'ora di creazione: la si fissa, così due esportazioni
-/// portano lo stesso profilo byte per byte (e le prove non dipendono dall'orologio).
+/// Profilo ICC da incorporare. moxcms scrive l'ora di creazione a ogni `encode` e non c'è modo di dargliela:
+/// si riscrivono i 12 byte dell'intestazione (da 24 a 36), così due esportazioni portano lo stesso profilo
+/// byte per byte e le prove non dipendono dall'orologio.
 fn profilo_icc(spazio: Spazio) -> Result<Vec<u8>, Errore> {
-    let mut p = match spazio {
+    let mut icc = match spazio {
         Spazio::Srgb => ColorProfile::new_srgb(),
         Spazio::DisplayP3 => ColorProfile::new_display_p3(),
-    };
-    p.creation_date_time = ColorDateTime {
-        year: 2026,
-        month: 1,
-        day_of_the_month: 1,
-        hours: 0,
-        minutes: 0,
-        seconds: 0,
-    };
-    p.encode().map_err(errore)
+    }
+    .encode()
+    .map_err(errore)?;
+    // 1 gennaio 2026, 00:00:00: anno, mese, giorno, ore, minuti, secondi, ciascuno a 16 bit
+    for (i, v) in [2026u16, 1, 1, 0, 0, 0].iter().enumerate() {
+        icc[24 + 2 * i..26 + 2 * i].copy_from_slice(&v.to_be_bytes());
+    }
+    Ok(icc)
 }
 
 /// Rec. 2020 lineare nel profilo ICC di arrivo, con gamma 1.
@@ -608,6 +607,10 @@ mod prove {
         let a = profilo_icc(Spazio::Srgb).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1100));
         assert_eq!(a, profilo_icc(Spazio::Srgb).unwrap());
+        assert!(
+            ColorProfile::new_from_slice(&a).is_ok(),
+            "il profilo ritoccato si legge ancora"
+        );
     }
 
     #[test]
