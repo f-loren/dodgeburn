@@ -145,7 +145,8 @@ export component Finestra inherits Window {
     title: "Dodgeburn";
     preferred-width: 1440px;
     preferred-height: 900px;
-    min-width: 1100px;
+    // Sotto questa larghezza la barra non ci sta; i pannelli nascondibili (Tab) arrivano dopo (DESIGN.md §9).
+    min-width: 1400px;
     min-height: 700px;
     background: Tema.fondo;
     default-font-family: Tema.carattere;
@@ -267,7 +268,8 @@ export component Finestra inherits Window {
             padding-right: 8px;
             spacing: 6px;
             VerticalLayout {
-                width: 190px;
+                preferred-width: 190px;
+                min-width: 96px;
                 alignment: center;
                 Text { text: root.nome-file; font-weight: Tema.peso-titolo; color: Tema.testo; overflow: elide; }
                 Text { text: root.stato-salvataggio; font-size: Tema.corpo-s; color: Tema.testo-2; overflow: elide; }

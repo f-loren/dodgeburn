@@ -48,6 +48,8 @@ fn main() {
     if let [_, flag, file] = args.as_slice()
         && flag == "--cattura"
     {
+        // dimensione fissa: la cattura non deve dipendere dallo schermo della macchina
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
         let (u, file) = (ui.as_weak(), file.clone());
         slint::Timer::single_shot(std::time::Duration::from_secs(1), move || {
             let img = u.upgrade().unwrap().window().take_snapshot().unwrap();
