@@ -13,7 +13,7 @@ use image::{
     codecs::{jpeg::JpegEncoder, png::PngEncoder, tiff::TiffEncoder},
     imageops::{self, FilterType},
 };
-use moxcms::{ColorProfile, Layout, ToneReprCurve, TransformOptions};
+use moxcms::{ColorDateTime, ColorProfile, Layout, ToneReprCurve, TransformOptions};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -62,6 +62,24 @@ pub struct Uscita<'a> {
     pub protetti: &'a [&'a Path],
     /// Consente di sostituire un file che esiste già e non è protetto.
     pub sovrascrivi: bool,
+}
+
+/// Profilo ICC da incorporare. moxcms ci scrive l'ora di creazione: la si fissa, così due esportazioni
+/// portano lo stesso profilo byte per byte (e le prove non dipendono dall'orologio).
+fn profilo_icc(spazio: Spazio) -> Result<Vec<u8>, Errore> {
+    let mut p = match spazio {
+        Spazio::Srgb => ColorProfile::new_srgb(),
+        Spazio::DisplayP3 => ColorProfile::new_display_p3(),
+    };
+    p.creation_date_time = ColorDateTime {
+        year: 2026,
+        month: 1,
+        day_of_the_month: 1,
+        hours: 0,
+        minutes: 0,
+        seconds: 0,
+    };
+    p.encode().map_err(errore)
 }
 
 /// Rec. 2020 lineare nel profilo ICC di arrivo, con gamma 1.
@@ -265,12 +283,7 @@ pub fn esporta(
 ) -> Result<(), Errore> {
     controlla_destinazione(dest, u)?;
     let (l, a, valori) = codifica(img, u.spazio, u.lato_lungo, annulla)?;
-    let icc = match u.spazio {
-        Spazio::Srgb => ColorProfile::new_srgb(),
-        Spazio::DisplayP3 => ColorProfile::new_display_p3(),
-    }
-    .encode()
-    .map_err(errore)?;
+    let icc = profilo_icc(u.spazio)?;
 
     let sedici = matches!(
         u.formato,
@@ -402,7 +415,7 @@ mod prove {
         .unwrap();
         let (px, icc) = leggi(&o);
         assert_eq!(&px[..3], &[200, 100, 30]);
-        assert_eq!(icc.unwrap(), ColorProfile::new_srgb().encode().unwrap());
+        assert_eq!(icc.unwrap(), profilo_icc(Spazio::Srgb).unwrap());
     }
 
     #[test]
@@ -428,16 +441,13 @@ mod prove {
         for (a, b) in px[..3].iter().zip([234u8, 51, 35]) {
             assert!(a.abs_diff(b) <= 1, "{px:?}");
         }
-        assert_eq!(
-            icc.unwrap(),
-            ColorProfile::new_display_p3().encode().unwrap()
-        );
+        assert_eq!(icc.unwrap(), profilo_icc(Spazio::DisplayP3).unwrap());
 
         // rosso P3 puro con il suo profilo: in P3 resta 255,0,0 (C6, con la tolleranza del JPEG), in sRGB esce dal gamut e si taglia
         scrivi_png(
             &j,
             [255, 0, 0],
-            Some(ColorProfile::new_display_p3().encode().unwrap()),
+            Some(profilo_icc(Spazio::DisplayP3).unwrap()),
         );
         let img = apri(&j).unwrap();
         esporta(
@@ -449,10 +459,7 @@ mod prove {
         .unwrap();
         let (px, icc) = leggi(&q);
         assert!(px[0] >= 250 && px[1] <= 6 && px[2] <= 6, "{px:?}");
-        assert_eq!(
-            icc.unwrap(),
-            ColorProfile::new_display_p3().encode().unwrap()
-        );
+        assert_eq!(icc.unwrap(), profilo_icc(Spazio::DisplayP3).unwrap());
         esporta(
             &img,
             &c.join("s.png"),
@@ -593,6 +600,14 @@ mod prove {
         let (l, a, v) = codifica(&img, Spazio::Srgb, Some(10), &no).unwrap();
         assert_eq!((l, a, v.len()), (10, 5, 150));
         assert_eq!(codifica(&img, Spazio::Srgb, Some(400), &no).unwrap().0, 40);
+    }
+
+    #[test]
+    fn il_profilo_incorporato_non_dipende_dall_orologio() {
+        // moxcms scrive l'ora nell'intestazione: senza fissarla, su una macchina lenta i due profili differivano
+        let a = profilo_icc(Spazio::Srgb).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(a, profilo_icc(Spazio::Srgb).unwrap());
     }
 
     #[test]
