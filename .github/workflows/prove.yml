@@ -1,0 +1,55 @@
+name: prove
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # la finestra si disegna con Skia su CPU, così la cattura non dipende dalla macchina
+  SLINT_BACKEND: winit-skia-software
+
+jobs:
+  sistema:
+    name: ${{ matrix.nome }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      # GPU software: lavapipe su Linux, WARP su Windows; su macOS c'è solo Metal
+      DODGEBURN_SOFTWARE: ${{ matrix.software }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { nome: linux, os: ubuntu-latest, software: "1", schermo: "xvfb-run -a" }
+          - { nome: windows, os: windows-latest, software: "1", schermo: "" }
+          - { nome: macos, os: macos-latest, software: "", schermo: "" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pacchetti di sistema (Linux)
+        if: matrix.nome == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 xvfb libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Riga di comando
+        shell: bash
+        run: |
+          cargo run -q -p dodgeburn-cli -- info
+          cargo run -q -p dodgeburn-cli -- prova cattura-cli-${{ matrix.nome }}.png
+      - name: Finestra
+        shell: bash
+        run: ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- --cattura cattura-finestra-${{ matrix.nome }}.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: catture-${{ matrix.nome }}
+          path: cattura-*.png
+          if-no-files-found: error

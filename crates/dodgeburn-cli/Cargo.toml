@@ -1,0 +1,15 @@
+[package]
+name = "dodgeburn-cli"
+description = "Il motore di Dodgeburn senza finestra, per le prove automatiche"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dodgeburn"
+path = "src/main.rs"
+
+[dependencies]
+dodgeburn-motore = { path = "../dodgeburn-motore" }
+png.workspace = true

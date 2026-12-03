@@ -1,0 +1,11 @@
+[package]
+name = "dodgeburn-motore"
+description = "Motore di Dodgeburn: libreria senza interfaccia, su wgpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+wgpu.workspace = true
+pollster.workspace = true

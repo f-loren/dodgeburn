@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+
+# Una sola versione di wgpu per tutto il progetto: si aggiorna insieme a Slint
+# (la sua interfaccia wgpu si chiama unstable-wgpu-30). La prova in
+# crates/dodgeburn-motore/tests/forma.rs fallisce se ce ne sono due.
+[workspace.dependencies]
+wgpu = { version = "30", default-features = false, features = ["wgsl", "metal", "dx12", "vulkan"] }
+pollster = "0.4"
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-skia", "renderer-skia-software", "compat-1-2", "unstable-wgpu-30"] }
+slint-build = "=1.19.1"
+png = "0.17"

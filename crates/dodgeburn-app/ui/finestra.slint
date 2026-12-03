@@ -1,0 +1,15 @@
+export component Finestra inherits Window {
+    title: "Dodgeburn";
+    width: 640px;
+    height: 400px;
+    background: #111;
+    in property <image> quadro;
+    in property <string> adattatore;
+
+    Image { width: 100%; height: 100%; source: root.quadro; image-fit: cover; }
+    Rectangle {
+        x: 24px; y: parent.height - 72px; width: parent.width - 48px; height: 48px;
+        border-radius: 12px; background: #1e1e208c; backdrop-blur: 30px;
+        Text { text: root.adattatore; color: white; font-size: 14px; }
+    }
+}
