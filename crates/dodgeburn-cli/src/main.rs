@@ -1,6 +1,7 @@
 //! Il motore senza finestra. Uso: `dodgeburn info`, `dodgeburn prova <file.png>`; con DODGEBURN_SOFTWARE=1 usa la GPU software.
 
 use dodgeburn_motore::immagine::{self, Formato, Spazio, Uscita};
+use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::{Errore, Motore, software_da_ambiente};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -31,7 +32,7 @@ fn esegui() -> Result<(), Errore> {
                 .map_err(|e| Errore(e.to_string()))
         }
         ["esporta", sorgente, dest, opzioni @ ..] => esporta(sorgente, dest, opzioni),
-        _ => Err(Errore("uso: dodgeburn info | prova <file.png> | esporta <sorgente> <destinazione> [--p3] [--16] [--lato N] [--qualita N] [--sovrascrivi]  (DODGEBURN_SOFTWARE=1 per la GPU software)".into())),
+        _ => Err(Errore("uso: dodgeburn info | prova <file.png> | esporta <sorgente> <destinazione> [--p3] [--16] [--lato N] [--qualita N] [--sovrascrivi] [--esposizione N --contrasto N --alte-luci N --ombre N --punto-nero N --luminosita N --temperatura N --tinta N --saturazione N --vividezza N]  (DODGEBURN_SOFTWARE=1 per la GPU software)".into())),
     }
 }
 
@@ -39,19 +40,30 @@ fn esegui() -> Result<(), Errore> {
 fn esporta(sorgente: &str, dest: &str, opzioni: &[&str]) -> Result<(), Errore> {
     let (mut spazio, mut sedici, mut lato, mut qualita, mut sovrascrivi) =
         (Spazio::Srgb, false, None, 92, false);
+    let mut regolazioni = Regolazioni::default();
     let mut it = opzioni.iter();
     while let Some(&o) = it.next() {
-        let mut numero = || {
+        let mut valore = || {
             it.next()
-                .and_then(|n| n.parse::<u32>().ok())
+                .and_then(|n| n.parse::<f32>().ok())
                 .ok_or_else(|| Errore(format!("{o} vuole un numero")))
         };
         match o {
             "--p3" => spazio = Spazio::DisplayP3,
             "--16" => sedici = true,
             "--sovrascrivi" => sovrascrivi = true,
-            "--lato" => lato = Some(numero()?),
-            "--qualita" => qualita = numero()?.min(100) as u8,
+            "--lato" => lato = Some(valore()? as u32),
+            "--qualita" => qualita = valore()?.clamp(1.0, 100.0) as u8,
+            "--temperatura" => regolazioni.temperatura = valore()?,
+            "--tinta" => regolazioni.tinta = valore()?,
+            "--esposizione" => regolazioni.esposizione = valore()?,
+            "--saturazione" => regolazioni.saturazione = valore()?,
+            "--vividezza" => regolazioni.vividezza = valore()?,
+            "--contrasto" => regolazioni.contrasto = valore()?,
+            "--alte-luci" => regolazioni.alte_luci = valore()?,
+            "--ombre" => regolazioni.ombre = valore()?,
+            "--punto-nero" => regolazioni.punto_nero = valore()?,
+            "--luminosita" => regolazioni.luminosita = valore()?,
             _ => return Err(Errore(format!("opzione sconosciuta: {o}"))),
         }
     }
@@ -68,7 +80,8 @@ fn esporta(sorgente: &str, dest: &str, opzioni: &[&str]) -> Result<(), Errore> {
             ));
         }
     };
-    let img = immagine::apri(Path::new(sorgente))?;
+    let mut img = immagine::apri(Path::new(sorgente))?;
+    img.regola(&regolazioni);
     if let Some(a) = &img.avviso {
         eprintln!("avviso: {a}");
     }

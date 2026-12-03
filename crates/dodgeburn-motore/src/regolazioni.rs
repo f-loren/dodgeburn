@@ -3,11 +3,14 @@
 //! `basic_adjustments.wgsl` di CalibRaw (Duecki1/CalibRaw, commit 52a00b1, GPL 3 o successiva).
 //! Lo shader della GPU dovrà darne lo stesso (prova di parità, C3).
 //!
-//! Ordine provvisorio: bianco, esposizione, saturazione e vividezza. CalibRaw applica saturazione e
-//! vividezza su un ramo a parte (`apply_scene_effects_node`) e lo ricongiunge con i toni in un punto
-//! che qui non è ancora verificato; si rivede quando entrano contrasto, luci e ombre.
+//! Ordine provvisorio: bianco, esposizione, alte luci e ombre, contrasto, saturazione e vividezza, poi sul
+//! display punto nero e luminosità (come in CalibRaw: `scene_adjustments.wgsl`, `view_transform.wgsl`).
+//! CalibRaw applica saturazione e vividezza su un ramo a parte (`apply_scene_effects_node`) e lo ricongiunge
+//! con i toni in un punto che qui non è verificato: i toni sono un guadagno che conserva la tinta, quindi
+//! l'ordine con la saturazione conta poco, ma una prova di parità con la GPU lo dirà.
 
 use crate::colore::*;
+use crate::toni::{self, Analisi};
 
 /// Valori dei cursori. Tutti a zero = nessun effetto.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -22,6 +25,16 @@ pub struct Regolazioni {
     pub saturazione: f32,
     /// da −100 a +100
     pub vividezza: f32,
+    /// da −100 a +100
+    pub contrasto: f32,
+    /// da −100 a +100
+    pub alte_luci: f32,
+    /// da −100 a +100
+    pub ombre: f32,
+    /// da −100 a +100
+    pub punto_nero: f32,
+    /// da −100 a +100
+    pub luminosita: f32,
 }
 
 /// Curva dei cursori di colore: un po' più dolce vicino allo zero.
@@ -112,11 +125,24 @@ impl Regolazioni {
         *self == Self::default()
     }
 
-    /// Un pixel della scena, in Rec. 2020 lineare.
-    pub fn applica(&self, rgb: Rgb) -> Rgb {
+    /// Alte luci, ombre e contrasto leggono la foto intera: servono i suoi percentili e la guida.
+    pub fn serve_l_analisi(&self) -> bool {
+        !(toni::fermo(self.alte_luci) && toni::fermo(self.ombre) && toni::fermo(self.contrasto))
+    }
+
+    /// Un pixel in Rec. 2020 lineare. `analisi` è la misura della foto prima di ogni regolazione e `(x, y)`
+    /// il pixel: se manca, alte luci, ombre e contrasto restano fermi.
+    pub fn applica(&self, rgb: Rgb, analisi: Option<(&Analisi, usize, usize)>) -> Rgb {
         let rgb = bilanciamento(rgb, self.temperatura, self.tinta);
-        let rgb = esposizione(rgb, self.esposizione);
-        saturazione_e_vividezza(rgb, self.saturazione, self.vividezza)
+        let mut rgb = esposizione(rgb, self.esposizione);
+        if let Some((a, x, y)) = analisi {
+            let p = a.percentili(self.esposizione);
+            let guida = a.guida(x, y) + self.esposizione.clamp(-5.0, 5.0);
+            rgb = toni::luci_e_ombre(rgb, self.alte_luci, self.ombre, guida, &p);
+            rgb = toni::contrasto(rgb, self.contrasto, p.p50);
+        }
+        let rgb = saturazione_e_vividezza(rgb, self.saturazione, self.vividezza);
+        toni::luminosita(toni::punto_nero(rgb, self.punto_nero), self.luminosita)
     }
 }
 
@@ -141,7 +167,7 @@ mod prove {
         let r = Regolazioni::default();
         assert!(r.e_neutra());
         for c in CAMPIONI {
-            assert_eq!(r.applica(c), c);
+            assert_eq!(r.applica(c, None), c);
         }
     }
 
@@ -151,12 +177,12 @@ mod prove {
             esposizione: 1.0,
             ..Default::default()
         };
-        assert_eq!(r.applica([0.1, 0.2, 0.3]), [0.2, 0.4, 0.6]);
+        assert_eq!(r.applica([0.1, 0.2, 0.3], None), [0.2, 0.4, 0.6]);
         let r = Regolazioni {
             esposizione: -2.0,
             ..Default::default()
         };
-        assert_eq!(r.applica([0.4, 0.8, 0.2]), [0.1, 0.2, 0.05]);
+        assert_eq!(r.applica([0.4, 0.8, 0.2], None), [0.1, 0.2, 0.05]);
     }
 
     #[test]
@@ -182,19 +208,22 @@ mod prove {
             saturazione: 100.0,
             ..Default::default()
         };
-        let g = r.applica([0.3; 3]);
+        let g = r.applica([0.3; 3], None);
         assert!(
             g.iter().all(|&c| (c - 0.3).abs() < 1e-5),
             "i grigi non hanno croma: {g:?}"
         );
         let c = [0.5, 0.3, 0.2];
         let croma = |v: Rgb| rec2020_a_oklab(v)[1].hypot(rec2020_a_oklab(v)[2]);
-        assert!(croma(r.applica(c)) > croma(c) * 1.3);
+        assert!(croma(r.applica(c, None)) > croma(c) * 1.3);
         let meno = Regolazioni {
             saturazione: -100.0,
             ..Default::default()
         };
-        assert!(croma(meno.applica(c)) < 1e-3, "−100 toglie tutto il colore");
+        assert!(
+            croma(meno.applica(c, None)) < 1e-3,
+            "−100 toglie tutto il colore"
+        );
     }
 
     #[test]
@@ -207,8 +236,8 @@ mod prove {
         let spento = [0.30, 0.34, 0.40];
         let vivo = [0.05, 0.40, 0.10];
         let (a, b) = (
-            croma(r.applica(spento)) / croma(spento),
-            croma(r.applica(vivo)) / croma(vivo),
+            croma(r.applica(spento, None)) / croma(spento),
+            croma(r.applica(vivo, None)) / croma(vivo),
         );
         assert!(a > b, "spento ×{a}, vivo ×{b}");
     }
@@ -223,7 +252,9 @@ mod prove {
         };
         for c in CAMPIONI {
             assert!(
-                r.applica(c).iter().all(|&v| v >= -1e-6 && v.is_finite()),
+                r.applica(c, None)
+                    .iter()
+                    .all(|&v| v >= -1e-6 && v.is_finite()),
                 "{c:?}"
             );
         }

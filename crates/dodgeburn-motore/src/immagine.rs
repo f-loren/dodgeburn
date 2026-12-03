@@ -6,6 +6,7 @@
 
 use crate::colore::{Mat3, REC2020_A_SRGB, Rgb, per, srgb_codifica};
 use crate::regolazioni::Regolazioni;
+use crate::toni;
 use crate::{Errore, errore};
 use image::{
     DynamicImage, ExtendedColorType, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader,
@@ -140,8 +141,16 @@ impl Immagine {
         if r.e_neutra() {
             return;
         }
-        for p in self.rgb.chunks_exact_mut(3) {
-            p.copy_from_slice(&r.applica([p[0], p[1], p[2]]));
+        // la misura si prende sulla foto com'è, prima di ogni regolazione
+        let analisi = r
+            .serve_l_analisi()
+            .then(|| toni::analizza(&self.rgb, self.larghezza as usize, self.altezza as usize));
+        let l = self.larghezza as usize;
+        for (i, p) in self.rgb.chunks_exact_mut(3).enumerate() {
+            p.copy_from_slice(&r.applica(
+                [p[0], p[1], p[2]],
+                analisi.as_ref().map(|a| (a, i % l, i / l)),
+            ));
         }
     }
 }
@@ -599,6 +608,42 @@ mod prove {
         let (l, a, v) = codifica(&img, Spazio::Srgb, Some(10), &no).unwrap();
         assert_eq!((l, a, v.len()), (10, 5, 150));
         assert_eq!(codifica(&img, Spazio::Srgb, Some(400), &no).unwrap().0, 40);
+    }
+
+    #[test]
+    fn regola_con_toni_alza_le_ombre_senza_toccare_le_luci() {
+        // metà foto molto scura, metà chiara: le ombre +100 schiariscono solo la prima metà
+        let (l, a) = (64usize, 64usize);
+        let mut img = Immagine {
+            larghezza: l as u32,
+            altezza: a as u32,
+            rgb: vec![0.0; l * a * 3],
+            avviso: None,
+        };
+        for (i, p) in img.rgb.chunks_exact_mut(3).enumerate() {
+            p.fill(if i % l < l / 2 { 0.004 } else { 0.5 });
+        }
+        let prima = img.rgb.clone();
+        img.regola(&Regolazioni {
+            ombre: 100.0,
+            ..Default::default()
+        });
+        let (scuro, chiaro) = (7 * 3 + 32 * l * 3, 55 * 3 + 32 * l * 3);
+        assert!(
+            img.rgb[scuro] > prima[scuro] * 1.5,
+            "{} contro {}",
+            img.rgb[scuro],
+            prima[scuro]
+        );
+        assert!((img.rgb[chiaro] / prima[chiaro] - 1.0).abs() < 0.02);
+        // tutti i toni a zero non costano l'analisi e non cambiano niente
+        let mut ferma = Immagine {
+            rgb: prima.clone(),
+            avviso: None,
+            ..img
+        };
+        ferma.regola(&Regolazioni::default());
+        assert_eq!(ferma.rgb, prima);
     }
 
     #[test]
