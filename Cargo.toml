@@ -14,6 +14,6 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 wgpu = { version = "30", default-features = false, features = ["wgsl", "metal", "dx12", "vulkan"] }
 pollster = "0.4"
-slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-skia", "renderer-skia-software", "compat-1-2", "unstable-wgpu-30"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-skia", "renderer-skia-software", "compat-1-2", "unstable-wgpu-30", "accessibility", "image-default-formats"] }
 slint-build = "=1.19.1"
 png = "0.17"
