@@ -1,15 +1,423 @@
+import { Tema } from "tema.slint";
+import { Voce, Parametro, Vetro, Icona, Cursore, Pulsante, PulsanteIcona, Segmenti, MenuAComparsa } from "componenti.slint";
+import "../assets/fonts/Inter-Regular.ttf";
+import "../assets/fonts/Inter-Medium.ttf";
+import "../assets/fonts/Inter-SemiBold.ttf";
+
+export { Parametro }
+
+export struct Livello {
+    nome: string,
+    sotto: string,
+    // 0 pixel, 1 regolazione, 2 livello di base (lucchetto, non si nasconde)
+    tipo: int,
+    selezionato: bool,
+    miniatura: image,
+    ha-maschera: bool,
+    maschera: image,
+}
+
+export struct Fotogramma { nome: string, miniatura: image, modificata: bool, selezionata: bool }
+
+component Separatore inherits Rectangle {
+    height: 1px;
+    background: Tema.giunto;
+}
+
+component RigaLivello inherits Rectangle {
+    in property <Livello> l;
+    in property <image> occhio;
+    in property <image> lucchetto;
+    in property <image> regola;
+    height: Tema.riga-livello;
+    border-radius: Tema.r-controllo;
+    background: root.l.selezionato ? Tema.accento : transparent;
+    accessible-role: list-item;
+    accessible-label: root.l.nome + ", " + root.l.sotto;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.l.selezionato;
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 8px;
+        spacing: 8px;
+        Rectangle {
+            width: 24px;
+            Icona {
+                icona: root.l.tipo == 2 ? root.lucchetto : root.occhio;
+                colore: root.l.selezionato ? Tema.su-accento : Tema.testo-2;
+            }
+        }
+        Rectangle {
+            width: 42px;
+            Rectangle {
+                height: 28px;
+                y: (parent.height - self.height) / 2;
+                border-radius: Tema.r-miniatura-livello;
+                clip: true;
+                background: root.l.tipo == 1 ? (root.l.selezionato ? #ffffff33 : Tema.campo) : transparent;
+                border-width: root.l.tipo == 1 ? 0px : 1px;
+                border-color: Tema.giunto-forte;
+                if root.l.tipo == 1: Icona { icona: root.regola; colore: root.l.selezionato ? Tema.su-accento : Tema.testo-2; }
+                if root.l.tipo != 1: Image {
+                    width: 100%; height: 100%;
+                    source: root.l.miniatura;
+                    image-fit: cover;
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.l.nome;
+                color: root.l.selezionato ? Tema.su-accento : Tema.testo;
+                font-size: Tema.corpo;
+                font-weight: Tema.peso-medio;
+                overflow: elide;
+            }
+            Text {
+                text: root.l.sotto;
+                color: root.l.selezionato ? Tema.su-accento : Tema.testo-2;
+                font-size: Tema.corpo-s;
+                overflow: elide;
+            }
+        }
+        if root.l.ha-maschera: Rectangle {
+            width: 28px;
+            Image {
+                width: 28px;
+                height: 28px;
+                y: (parent.height - self.height) / 2;
+                source: root.l.maschera;
+                accessible-role: image;
+                accessible-label: "Maschera";
+            }
+        }
+    }
+}
+
+component Blocco inherits VerticalLayout {
+    in property <string> titolo;
+    in property <image> freccia;
+    in property <image> azione;
+    in property <string> nome-azione;
+    callback azione-premuta();
+    padding-left: Tema.margine;
+    padding-right: Tema.margine;
+    padding-top: 2px;
+    padding-bottom: 6px;
+    HorizontalLayout {
+        height: 30px;
+        spacing: 6px;
+        Icona { icona: root.freccia; width: 12px; height: 12px; colore: Tema.testo-3; y: (parent.height - self.height) / 2; }
+        Text {
+            text: root.titolo;
+            color: Tema.testo;
+            font-size: Tema.corpo;
+            font-weight: Tema.peso-titolo;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        Rectangle { }
+        if root.nome-azione != "": PulsanteIcona {
+            icona: root.azione;
+            nome: root.nome-azione;
+            premuto => { root.azione-premuta(); }
+        }
+    }
+    @children
+}
+
+component Istogramma inherits Rectangle {
+    height: 76px;
+    border-radius: Tema.r-controllo;
+    background: #00000047;
+    clip: true;
+    accessible-role: image;
+    accessible-label: "Istogramma";
+    for i in 9: Rectangle {
+        x: (i + 1) * parent.width / 10;
+        width: 1px;
+        background: rgba(255, 255, 255, 0.09);
+    }
+}
+
 export component Finestra inherits Window {
     title: "Dodgeburn";
-    width: 640px;
-    height: 400px;
-    background: #111;
-    in property <image> quadro;
-    in property <string> adattatore;
+    preferred-width: 1440px;
+    preferred-height: 900px;
+    min-width: 1100px;
+    min-height: 700px;
+    background: Tema.fondo;
+    default-font-family: Tema.carattere;
+    default-font-size: Tema.corpo;
+    default-font-weight: 400;
 
-    Image { width: 100%; height: 100%; source: root.quadro; image-fit: cover; }
-    Rectangle {
-        x: 24px; y: parent.height - 72px; width: parent.width - 48px; height: 48px;
-        border-radius: 12px; background: #1e1e208c; backdrop-blur: 30px;
-        Text { text: root.adattatore; color: white; font-size: 14px; }
+    in property <image> foto;
+    in property <string> nome-file: "DSC_4127.NEF";
+    in property <string> stato-salvataggio: "Modifiche salvate";
+    in property <string> zoom: "52%";
+    in property <string> cartella: "Lago, settembre 2026";
+    in property <string> cartella-dettaglio: "16 foto, Nikon D610";
+    in property <string> iso: "ISO 200";
+    in property <string> focale: "35 mm";
+    in property <string> diaframma: "f/5,6";
+    in property <string> tempo: "1/250 s";
+    in property <[Livello]> livelli;
+    in property <[Fotogramma]> striscia;
+    in property <[Parametro]> bianco;
+    in property <[Parametro]> luce;
+    in property <[Parametro]> colore;
+    in property <Parametro> opacita;
+    in property <string> fusione: "Normale";
+    in property <string> nome-livello: "Sviluppo";
+    in-out property <int> strumento: 0;
+    callback modifica(/* blocco */ int, /* indice */ int, /* valore */ float);
+
+    private property <image> i-occhio: @image-url("../assets/icone/eye.svg");
+    private property <image> i-lucchetto: @image-url("../assets/icone/lock.svg");
+    private property <image> i-regola: @image-url("../assets/icone/sliders-horizontal.svg");
+    private property <image> i-freccia: @image-url("../assets/icone/chevron-down.svg");
+
+    Image {
+        width: 100%;
+        height: 100%;
+        source: root.foto;
+        image-fit: cover;
+        accessible-role: image;
+        accessible-label: "Foto aperta";
+    }
+
+    // Sinistra: livelli
+    Vetro {
+        x: Tema.distanza; y: Tema.distanza;
+        width: Tema.larghezza-livelli;
+        height: parent.height - 2 * Tema.distanza;
+        accessible-role: groupbox;
+        accessible-label: "Livelli";
+        VerticalLayout {
+            padding-top: 10px;
+            padding-bottom: 10px;
+            HorizontalLayout {
+                height: 32px;
+                padding-left: Tema.margine;
+                padding-right: 8px;
+                Text { text: "Livelli"; font-weight: Tema.peso-titolo; color: Tema.testo; vertical-alignment: center; }
+                Rectangle { }
+                PulsanteIcona { icona: @image-url("../assets/icone/plus.svg"); nome: "Aggiungi livello"; }
+            }
+            VerticalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                accessible-role: list;
+                accessible-label: "Livelli del documento";
+                for l in root.livelli: RigaLivello {
+                    l: l;
+                    occhio: root.i-occhio;
+                    lucchetto: root.i-lucchetto;
+                    regola: root.i-regola;
+                }
+            }
+            Rectangle { height: 8px; }
+            Separatore { }
+            Rectangle { height: 8px; }
+            // Fusione e opacità del livello scelto: spente sul livello di base
+            HorizontalLayout {
+                height: Tema.riga;
+                padding-left: Tema.margine;
+                padding-right: Tema.margine;
+                spacing: 8px;
+                opacity: 0.42;
+                Text { text: "Fusione"; color: Tema.testo-2; width: 64px; vertical-alignment: center; }
+                MenuAComparsa { testo: root.fusione; nome: "Metodo di fusione"; freccia: root.i-freccia; y: (parent.height - self.height) / 2; }
+            }
+            Rectangle {
+                height: opacita-cursore.height + 4px;
+                Cursore {
+                    x: Tema.margine;
+                    width: parent.width - 2 * Tema.margine;
+                    y: 4px;
+                    abilitato: false;
+                    p: root.opacita;
+                }
+                opacita-cursore := Rectangle { height: 45px; visible: false; }
+            }
+            Rectangle { }
+            VerticalLayout {
+                padding-left: Tema.margine;
+                padding-right: Tema.margine;
+                padding-top: 8px;
+                padding-bottom: 2px;
+                spacing: 2px;
+                Text { text: root.cartella; color: Tema.testo; font-weight: Tema.peso-medio; overflow: elide; }
+                Text { text: root.cartella-dettaglio; color: Tema.testo-2; font-size: Tema.corpo-s; overflow: elide; }
+            }
+        }
+    }
+
+    // In alto: barra
+    Vetro {
+        x: 296px; y: Tema.distanza;
+        width: parent.width - 296px - 320px;
+        height: Tema.altezza-barra;
+        border-radius: Tema.r-barra;
+        accessible-role: groupbox;
+        accessible-label: "Barra degli strumenti";
+        HorizontalLayout {
+            padding-left: Tema.margine;
+            padding-right: 8px;
+            spacing: 6px;
+            VerticalLayout {
+                width: 190px;
+                alignment: center;
+                Text { text: root.nome-file; font-weight: Tema.peso-titolo; color: Tema.testo; overflow: elide; }
+                Text { text: root.stato-salvataggio; font-size: Tema.corpo-s; color: Tema.testo-2; overflow: elide; }
+            }
+            Rectangle { }
+            Segmenti {
+                y: (parent.height - self.height) / 2;
+                voci: [
+                    { testo: "Regola", icona: root.i-regola },
+                    { testo: "Ritaglia", icona: @image-url("../assets/icone/crop.svg") },
+                    { testo: "Ripara", icona: @image-url("../assets/icone/bandage.svg") },
+                ];
+                scelta <=> root.strumento;
+            }
+            Rectangle { }
+            PulsanteIcona { icona: @image-url("../assets/icone/undo-2.svg"); nome: "Annulla"; y: (parent.height - self.height) / 2; }
+            PulsanteIcona { icona: @image-url("../assets/icone/redo-2.svg"); nome: "Ripeti"; y: (parent.height - self.height) / 2; }
+            Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
+            PulsanteIcona { icona: @image-url("../assets/icone/columns-2.svg"); nome: "Mostra originale"; y: (parent.height - self.height) / 2; }
+            Rectangle {
+                width: 74px;
+                accessible-role: button;
+                accessible-label: "Zoom " + root.zoom;
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 3px;
+                    padding-right: 6px;
+                    Text { text: root.zoom; color: Tema.testo-2; vertical-alignment: center; }
+                    Icona { icona: root.i-freccia; width: 14px; height: 14px; y: (parent.height - self.height) / 2; }
+                }
+            }
+            Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
+            Pulsante { testo: "Esporta…"; stile: 1; y: (parent.height - self.height) / 2; }
+        }
+    }
+
+    // A destra: regolazioni
+    Vetro {
+        x: parent.width - Tema.larghezza-regolazioni - Tema.distanza;
+        y: Tema.distanza;
+        width: Tema.larghezza-regolazioni;
+        height: parent.height - 2 * Tema.distanza;
+        accessible-role: groupbox;
+        accessible-label: "Regolazioni";
+        VerticalLayout {
+            padding-top: 10px;
+            padding-bottom: 10px;
+            HorizontalLayout {
+                height: 32px;
+                padding-left: Tema.margine;
+                padding-right: 8px;
+                Text { text: root.nome-livello; font-weight: Tema.peso-titolo; color: Tema.testo; vertical-alignment: center; overflow: elide; }
+                Rectangle { }
+                PulsanteIcona { icona: @image-url("../assets/icone/rotate-ccw.svg"); nome: "Ripristina le regolazioni di questo livello"; }
+            }
+            Rectangle {
+                height: 82px;
+                Istogramma { x: Tema.margine; width: parent.width - 2 * Tema.margine; y: 2px; }
+            }
+            HorizontalLayout {
+                padding-left: Tema.margine;
+                padding-right: Tema.margine;
+                padding-top: 2px;
+                Text { text: root.iso; color: Tema.testo-2; font-size: Tema.corpo-s; }
+                Rectangle { }
+                Text { text: root.focale; color: Tema.testo-2; font-size: Tema.corpo-s; }
+                Rectangle { }
+                Text { text: root.diaframma; color: Tema.testo-2; font-size: Tema.corpo-s; }
+                Rectangle { }
+                Text { text: root.tempo; color: Tema.testo-2; font-size: Tema.corpo-s; }
+            }
+            Rectangle { height: 8px; }
+            Separatore { }
+            Rectangle { height: 8px; }
+            Flickable {
+                VerticalLayout {
+                    alignment: start;
+                    Blocco {
+                        titolo: "Bilanciamento del bianco";
+                        freccia: root.i-freccia;
+                        azione: @image-url("../assets/icone/pipette.svg");
+                        nome-azione: "Contagocce sul grigio";
+                        MenuAComparsa { testo: "Come scattato"; nome: "Predefinito del bianco"; freccia: root.i-freccia; }
+                        Rectangle { height: 2px; }
+                        for p[i] in root.bianco: Cursore { p: p; cambiato(v) => { root.modifica(0, i, v); } }
+                    }
+                    Blocco {
+                        titolo: "Luce";
+                        freccia: root.i-freccia;
+                        for p[i] in root.luce: Cursore { p: p; cambiato(v) => { root.modifica(1, i, v); } }
+                    }
+                    Blocco {
+                        titolo: "Colore";
+                        freccia: root.i-freccia;
+                        for p[i] in root.colore: Cursore { p: p; cambiato(v) => { root.modifica(2, i, v); } }
+                    }
+                }
+            }
+        }
+    }
+
+    // In basso: striscia delle foto della cartella
+    Vetro {
+        x: 296px;
+        y: parent.height - Tema.distanza - Tema.altezza-striscia;
+        width: parent.width - 296px - 320px;
+        height: Tema.altezza-striscia;
+        border-radius: Tema.r-barra;
+        clip: true;
+        accessible-role: list;
+        accessible-label: "Foto della cartella";
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 10px;
+            alignment: start;
+            for f in root.striscia: Rectangle {
+                width: Tema.miniatura-w;
+                accessible-role: list-item;
+                accessible-label: f.nome + (f.modificata ? ", modificata" : "");
+                accessible-item-selectable: true;
+                accessible-item-selected: f.selezionata;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: Tema.miniatura-h;
+                    border-radius: Tema.r-miniatura;
+                    clip: true;
+                    Image { source: f.miniatura; image-fit: cover; width: 100%; height: 100%; }
+                    if f.modificata: Rectangle {
+                        x: parent.width - self.width - 5px;
+                        y: parent.height - self.height - 5px;
+                        width: 14px; height: 14px;
+                        border-radius: 7px;
+                        background: #00000099;
+                        Icona { icona: root.i-regola; width: 10px; height: 10px; colore: #ffffff; }
+                    }
+                }
+                if f.selezionata: Rectangle {
+                    y: (parent.height - Tema.miniatura-h) / 2;
+                    x: -2px; width: parent.width + 4px; height: Tema.miniatura-h + 4px;
+                    border-radius: Tema.r-miniatura + 2px;
+                    border-width: 3px;
+                    border-color: Tema.accento-linea;
+                }
+            }
+        }
+        Rectangle {
+            x: parent.width - self.width;
+            width: 56px;
+            background: @linear-gradient(90deg, Tema.vetro-pieno.transparentize(1) 0%, Tema.vetro-pieno 100%);
+        }
     }
 }

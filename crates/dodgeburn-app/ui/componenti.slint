@@ -1,0 +1,230 @@
+// Un solo componente per tipo di controllo (SPEC §3.9, DESIGN.md §4).
+import { Tema } from "tema.slint";
+
+export struct Voce { testo: string, icona: image }
+
+// Dati di un cursore; il testo del valore lo formatta Rust (virgola, segno meno, migliaia).
+export struct Parametro {
+    etichetta: string,
+    valore: float,
+    minimo: float,
+    massimo: float,
+    passo: float,
+    predefinito: float,
+    testo: string,
+    // la traccia: a→b fino a `taglio`, poi c→d; tutti uguali = traccia neutra
+    a: color, b: color, c: color, d: color,
+    taglio: float,
+}
+
+export component Vetro inherits Rectangle {
+    in property <bool> pieno: false;
+    background: root.pieno ? Tema.vetro-pieno : Tema.vetro;
+    backdrop-blur: Tema.sfocatura;
+    border-radius: Tema.r-pannello;
+    border-width: 1px;
+    border-color: Tema.giunto;
+    drop-shadow-color: Tema.ombra;
+    drop-shadow-blur: 32px;
+    drop-shadow-offset-y: 12px;
+}
+
+export component Icona inherits Image {
+    in property <image> icona;
+    in property <color> colore: Tema.testo-2;
+    source: root.icona;
+    width: 16px;
+    height: 16px;
+    colorize: root.colore;
+}
+
+export component Cursore inherits FocusScope {
+    in property <Parametro> p;
+    in property <bool> abilitato: true;
+    callback cambiato(float);
+
+    private property <float> corsa: max(root.p.massimo - root.p.minimo, 0.000001);
+    private property <float> posizione: clamp((root.p.valore - root.p.minimo) / root.corsa, 0, 1);
+    private property <bool> neutra: root.p.a == root.p.d && root.p.b == root.p.c && root.p.a == root.p.b;
+    private property <bool> a-zero: root.p.valore == root.p.predefinito;
+
+    function da-x(x: length) -> float {
+        // il valore si aggancia al passo
+        root.p.minimo + Math.round(clamp(x / track.width, 0, 1) * root.corsa / root.p.passo) * root.p.passo
+    }
+    function muovi(passi: float) { root.cambiato(clamp(root.p.valore + passi * root.p.passo, root.p.minimo, root.p.massimo)); }
+
+    height: 45px;
+    enabled: root.abilitato;
+    accessible-role: slider;
+    accessible-label: root.p.etichetta;
+    accessible-value: root.p.testo;
+    accessible-value-minimum: root.p.minimo;
+    accessible-value-maximum: root.p.massimo;
+    accessible-value-step: root.p.passo;
+    accessible-action-increment => { root.muovi(1); }
+    accessible-action-decrement => { root.muovi(-1); }
+    key-pressed(e) => {
+        if e.text == Key.LeftArrow || e.text == Key.DownArrow { root.muovi(e.modifiers.shift ? -10 : -1); return accept; }
+        if e.text == Key.RightArrow || e.text == Key.UpArrow { root.muovi(e.modifiers.shift ? 10 : 1); return accept; }
+        reject
+    }
+
+    Rectangle {
+        opacity: root.abilitato ? 1 : 0.42;
+        Text {
+            x: 0; y: 3px; height: 18px;
+            text: root.p.etichetta;
+            color: Tema.testo-2;
+            font-size: Tema.corpo;
+            vertical-alignment: center;
+        }
+        Text {
+            y: 3px; height: 18px; width: parent.width;
+            text: root.p.testo;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            color: root.a-zero ? Tema.testo-3 : Tema.testo;
+            font-size: Tema.corpo;
+            font-weight: root.a-zero ? 400 : Tema.peso-medio;
+        }
+        track := Rectangle {
+            x: 0; y: 25px; width: parent.width; height: 6px;
+            border-radius: 3px;
+            border-width: 1px;
+            border-color: Tema.traccia-bordo;
+            background: root.neutra ? Tema.campo-attivo
+                : @linear-gradient(90deg, root.p.a 0%, root.p.b root.p.taglio * 100%, root.p.c root.p.taglio * 100%, root.p.d 100%);
+        }
+        // 21 tacchette, una lunga ogni cinque
+        for i in 21: Rectangle {
+            x: i * (parent.width - 1px) / 20;
+            y: 33px;
+            width: 1px;
+            height: mod(i, 5) == 0 ? 6px : 3px;
+            background: Tema.tacca;
+        }
+        Rectangle {
+            x: root.posizione * parent.width - 2px; y: 22px; width: 4px; height: 12px;
+            border-radius: 2px;
+            background: #ffffff;
+            drop-shadow-blur: 3px;
+            drop-shadow-offset-y: 1px;
+            drop-shadow-color: #00000080;
+        }
+        Rectangle {
+            border-radius: 3px;
+            border-width: root.has-focus ? 2px : 0px;
+            border-color: Tema.accento-linea;
+        }
+        TouchArea {
+            y: 18px;
+            height: parent.height - 18px;
+            changed pressed => { if self.pressed { root.focus(); root.cambiato(root.da-x(self.mouse-x)); } }
+            moved => { if self.pressed { root.cambiato(root.da-x(self.mouse-x)); } }
+            double-clicked => { root.cambiato(root.p.predefinito); }
+        }
+    }
+}
+
+export component Pulsante inherits Rectangle {
+    in property <string> testo;
+    // 0 normale, 1 principale, 2 senza fondo con bordo
+    in property <int> stile: 0;
+    callback premuto();
+    height: Tema.riga;
+    border-radius: Tema.r-controllo;
+    background: root.stile == 1 ? Tema.accento : root.stile == 0 ? Tema.campo-attivo : transparent;
+    border-width: root.stile == 2 ? 1px : 0px;
+    border-color: Tema.giunto-forte;
+    accessible-role: button;
+    accessible-label: root.testo;
+    accessible-action-default => { root.premuto(); }
+    min-width: label.preferred-width + 26px;
+    label := Text {
+        text: root.testo;
+        color: root.stile == 1 ? Tema.su-accento : Tema.testo;
+        font-size: Tema.corpo;
+        font-weight: root.stile == 2 ? Tema.peso-medio : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea { clicked => { root.premuto(); } }
+}
+
+export component PulsanteIcona inherits Rectangle {
+    in property <image> icona;
+    in property <string> nome;
+    in property <bool> attivo: false;
+    callback premuto();
+    width: Tema.riga;
+    height: Tema.riga;
+    border-radius: Tema.r-controllo;
+    background: root.attivo ? Tema.campo-attivo : transparent;
+    accessible-role: button;
+    accessible-label: root.nome;
+    accessible-action-default => { root.premuto(); }
+    Icona { colore: root.attivo ? Tema.testo : Tema.testo-2; icona: root.icona; }
+    TouchArea { clicked => { root.premuto(); } }
+}
+
+// Scelte brevi che si escludono (strumenti, formato, profilo).
+export component Segmenti inherits Rectangle {
+    in property <[Voce]> voci;
+    in-out property <int> scelta;
+    callback scelto(int);
+    height: Tema.riga + 4px;
+    border-radius: Tema.r-controllo + 2px;
+    background: Tema.campo;
+    accessible-role: tab-list;
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for v[i] in root.voci: Rectangle {
+            border-radius: Tema.r-controllo;
+            background: root.scelta == i ? Tema.campo-attivo : transparent;
+            drop-shadow-color: root.scelta == i ? #0000004d : transparent;
+            drop-shadow-blur: 2px;
+            drop-shadow-offset-y: 1px;
+            accessible-role: tab;
+            accessible-label: v.testo;
+            accessible-checked: root.scelta == i;
+            accessible-action-default => { root.scelto(i); }
+            HorizontalLayout {
+                padding-left: 9px;
+                padding-right: 11px;
+                spacing: 6px;
+                alignment: center;
+                Icona { colore: root.scelta == i ? Tema.testo : Tema.testo-2; icona: v.icona; y: (parent.height - self.height) / 2; }
+                Text {
+                    text: v.testo;
+                    color: root.scelta == i ? Tema.testo : Tema.testo-2;
+                    font-size: Tema.corpo;
+                    font-weight: Tema.peso-medio;
+                    vertical-alignment: center;
+                }
+            }
+            TouchArea { clicked => { root.scelto(i); } }
+        }
+    }
+}
+
+// Menu a comparsa chiuso: il valore e la freccia. L'apertura arriva con i menu veri.
+export component MenuAComparsa inherits Rectangle {
+    in property <string> testo;
+    in property <string> nome;
+    in property <image> freccia;
+    height: 24px;
+    border-radius: Tema.r-controllo;
+    background: Tema.campo;
+    accessible-role: combobox;
+    accessible-label: root.nome;
+    accessible-value: root.testo;
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 6px;
+        Text { text: root.testo; color: Tema.testo; font-size: Tema.corpo; vertical-alignment: center; }
+        Rectangle { }
+        Icona { icona: root.freccia; width: 14px; height: 14px; y: (parent.height - self.height) / 2; }
+    }
+}

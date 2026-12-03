@@ -2,8 +2,9 @@
 
 Fotoritocco open source per Mac, Windows e Linux: sviluppo RAW, livelli e maschere su GPU.
 
-Stato: scheletro vuoto, nessuna funzione dell'app. Serve a provare che compilazione e prove automatiche
-reggono sui tre sistemi (wgpu 30 e Slint 1.19, con GPU software nelle azioni di GitHub).
+Stato: v0.1 in costruzione, schermata 01 (Regola) con dati d'esempio: tema, componenti e cursori (`docs/DESIGN.md`).
+Foto, livelli e striscia sono di prova (`crates/dodgeburn-app/demo/`, foto pubbliche); il motore non è ancora collegato.
+Riferimento di aspetto: `docs/riferimenti/01-regola.png` (mockup) e `01-regola-app.png` (l'app, cattura di Linux).
 
 ## Parti
 

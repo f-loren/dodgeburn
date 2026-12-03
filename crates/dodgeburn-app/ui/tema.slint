@@ -1,0 +1,47 @@
+// Tutti i valori di DESIGN.md §3. Nei componenti non si scrive nessun colore né misura a mano.
+// Colori in sRGB; la conversione per l'uscita Display P3 (R23) si farà qui, in un punto solo.
+export global Tema {
+    out property <string> carattere: "Inter";
+
+    out property <color> fondo: #1e1e1e;
+    out property <color> vetro: rgba(34, 34, 36, 0.78);
+    out property <color> vetro-pieno: rgba(28, 28, 30, 0.92);
+    out property <length> sfocatura: 40px;
+    out property <color> giunto: rgba(255, 255, 255, 0.10);
+    out property <color> giunto-forte: rgba(255, 255, 255, 0.18);
+    out property <color> testo: rgba(255, 255, 255, 0.94);
+    out property <color> testo-2: rgba(255, 255, 255, 0.72);
+    out property <color> testo-3: rgba(255, 255, 255, 0.55);
+    out property <color> campo: rgba(255, 255, 255, 0.08);
+    out property <color> campo-attivo: rgba(255, 255, 255, 0.15);
+    out property <color> accento: #006edb;
+    out property <color> accento-linea: #4aa3ff;
+    out property <color> su-accento: #ffffff;
+    out property <color> maschera: rgba(255, 59, 48, 0.5);
+    out property <color> avviso: #ffb020;
+    out property <color> ombra: rgba(0, 0, 0, 0.45);
+    out property <color> tacca: rgba(255, 255, 255, 0.4);
+    out property <color> traccia-bordo: rgba(255, 255, 255, 0.14);
+
+    out property <length> corpo: 12.5px;
+    out property <length> corpo-s: 11px;
+    out property <int> peso-medio: 500;
+    out property <int> peso-titolo: 650;
+
+    out property <length> r-pannello: 12px;
+    out property <length> r-barra: 10px;
+    out property <length> r-controllo: 6px;
+    out property <length> r-miniatura: 5px;
+    out property <length> r-miniatura-livello: 3px;
+    out property <length> margine: 14px;
+    out property <length> distanza: 8px;
+    out property <length> riga: 28px;
+    out property <length> riga-livello: 44px;
+    out property <length> riga-sottomaschera: 34px;
+    out property <length> larghezza-livelli: 280px;
+    out property <length> larghezza-regolazioni: 304px;
+    out property <length> altezza-barra: 44px;
+    out property <length> altezza-striscia: 80px;
+    out property <length> miniatura-w: 90px;
+    out property <length> miniatura-h: 60px;
+}
