@@ -1,0 +1,15 @@
+[package]
+name = "dodgeburn-app"
+description = "Finestra di Dodgeburn: l'unica parte che conosce l'interfaccia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+dodgeburn-motore = { path = "../dodgeburn-motore" }
+slint.workspace = true
+png.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
