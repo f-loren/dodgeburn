@@ -1,6 +1,9 @@
 //! Il motore senza finestra. Uso: `dodgeburn info`, `dodgeburn prova <file.png>`; con DODGEBURN_SOFTWARE=1 usa la GPU software.
 
+use dodgeburn_motore::immagine::{self, Formato, Spazio, Uscita};
 use dodgeburn_motore::{Errore, Motore, software_da_ambiente};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 fn main() {
     if let Err(e) = esegui() {
@@ -27,6 +30,54 @@ fn esegui() -> Result<(), Errore> {
                 .and_then(|mut w| w.write_image_data(&q.rgba))
                 .map_err(|e| Errore(e.to_string()))
         }
-        _ => Err(Errore("uso: dodgeburn info | dodgeburn prova <file.png>  (DODGEBURN_SOFTWARE=1 per la GPU software)".into())),
+        ["esporta", sorgente, dest, opzioni @ ..] => esporta(sorgente, dest, opzioni),
+        _ => Err(Errore("uso: dodgeburn info | prova <file.png> | esporta <sorgente> <destinazione> [--p3] [--16] [--lato N] [--qualita N] [--sovrascrivi]  (DODGEBURN_SOFTWARE=1 per la GPU software)".into())),
     }
+}
+
+/// Il formato lo dice l'estensione della destinazione (.jpg, .png, .tif).
+fn esporta(sorgente: &str, dest: &str, opzioni: &[&str]) -> Result<(), Errore> {
+    let (mut spazio, mut sedici, mut lato, mut qualita, mut sovrascrivi) =
+        (Spazio::Srgb, false, None, 92, false);
+    let mut it = opzioni.iter();
+    while let Some(&o) = it.next() {
+        let mut numero = || {
+            it.next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .ok_or_else(|| Errore(format!("{o} vuole un numero")))
+        };
+        match o {
+            "--p3" => spazio = Spazio::DisplayP3,
+            "--16" => sedici = true,
+            "--sovrascrivi" => sovrascrivi = true,
+            "--lato" => lato = Some(numero()?),
+            "--qualita" => qualita = numero()?.min(100) as u8,
+            _ => return Err(Errore(format!("opzione sconosciuta: {o}"))),
+        }
+    }
+    let estensione = Path::new(dest)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase());
+    let formato = match estensione.as_deref() {
+        Some("jpg" | "jpeg") => Formato::Jpeg(qualita),
+        Some("png") => Formato::Png { sedici_bit: sedici },
+        Some("tif" | "tiff") => Formato::Tiff { sedici_bit: sedici },
+        _ => {
+            return Err(Errore(
+                "la destinazione deve finire in .jpg, .png o .tif".into(),
+            ));
+        }
+    };
+    let img = immagine::apri(Path::new(sorgente))?;
+    if let Some(a) = &img.avviso {
+        eprintln!("avviso: {a}");
+    }
+    let uscita = Uscita {
+        formato,
+        spazio,
+        lato_lungo: lato,
+        protetti: &[Path::new(sorgente)],
+        sovrascrivi,
+    };
+    immagine::esporta(&img, Path::new(dest), &uscita, &AtomicBool::new(false))
 }

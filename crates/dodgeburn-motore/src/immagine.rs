@@ -1,0 +1,605 @@
+//! Apertura di JPEG, PNG e TIFF e uscita in JPEG, PNG e TIFF (SPEC §3.1 e §3.8).
+//! Dentro il motore la foto è Rec. 2020 lineare in virgola mobile; dal profilo incorporato
+//! (sRGB se manca) si arriva con moxcms, all'uscita si torna a sRGB o Display P3 con le matrici di `colore`.
+//! Questo è il riferimento su CPU: l'esportazione vera passerà dalla GPU (prova C3).
+//! Il file di partenza si apre solo in lettura; si scrive sempre un file nuovo, mai sopra una sorgente.
+
+use crate::colore::{Mat3, REC2020_A_SRGB, Rgb, per, srgb_codifica};
+use crate::regolazioni::Regolazioni;
+use crate::{Errore, errore};
+use image::{
+    DynamicImage, ExtendedColorType, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader,
+    Rgb as Px,
+    codecs::{jpeg::JpegEncoder, png::PngEncoder, tiff::TiffEncoder},
+    imageops::{self, FilterType},
+};
+use moxcms::{ColorProfile, Layout, ToneReprCurve, TransformOptions};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// Rec. 2020 → Display P3: inversa di `P3_A_REC2020`.
+const REC2020_A_P3: Mat3 = [
+    [1.343_578_3, -0.282_179_6, -0.061_398_7],
+    [-0.065_297_4, 1.075_787_9, -0.010_490_4],
+    [0.002_821_7, -0.019_598_5, 1.016_776_7],
+];
+
+/// Foto in Rec. 2020 lineare, tre valori `f32` per pixel, riga dopo riga.
+pub struct Immagine {
+    pub larghezza: u32,
+    pub altezza: u32,
+    pub rgb: Vec<f32>,
+    /// Cosa è andato storto senza fermare l'apertura (profilo illeggibile: letta come sRGB).
+    pub avviso: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Formato {
+    /// qualità da 1 a 100
+    Jpeg(u8),
+    Png {
+        sedici_bit: bool,
+    },
+    Tiff {
+        sedici_bit: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spazio {
+    Srgb,
+    DisplayP3,
+}
+
+pub struct Uscita<'a> {
+    pub formato: Formato,
+    pub spazio: Spazio,
+    /// Lato lungo in pixel; mai oltre la foto (non si ingrandisce).
+    pub lato_lungo: Option<u32>,
+    /// Originali che non si toccano per nessun motivo: percorso uguale a uno di loro, rifiutato.
+    pub protetti: &'a [&'a Path],
+    /// Consente di sostituire un file che esiste già e non è protetto.
+    pub sovrascrivi: bool,
+}
+
+/// Rec. 2020 lineare nel profilo ICC di arrivo, con gamma 1.
+fn rec2020_lineare() -> ColorProfile {
+    let mut p = ColorProfile::new_bt2020();
+    let lineare = ToneReprCurve::Parametric(vec![1.0]);
+    p.red_trc = Some(lineare.clone());
+    p.green_trc = Some(lineare.clone());
+    p.blue_trc = Some(lineare);
+    p
+}
+
+/// Apre un JPEG, PNG o TIFF in sola lettura, applica l'orientamento EXIF e porta i colori in Rec. 2020 lineare.
+pub fn apri(percorso: &Path) -> Result<Immagine, Errore> {
+    let mut dec = ImageReader::open(percorso)
+        .map_err(errore)?
+        .with_guessed_format()
+        .map_err(errore)?
+        .into_decoder()
+        .map_err(errore)?;
+    let icc = dec.icc_profile().map_err(errore)?;
+    let orientamento = dec.orientation().map_err(errore)?;
+    let mut img = DynamicImage::from_decoder(dec).map_err(errore)?;
+    img.apply_orientation(orientamento);
+
+    let mut avviso = None;
+    let sorgente = match icc.as_deref().map(ColorProfile::new_from_slice) {
+        Some(Ok(p)) if p.color_space == moxcms::DataColorSpace::Rgb => p,
+        Some(_) => {
+            avviso = Some("profilo colore illeggibile o non RGB: letta come sRGB".into());
+            ColorProfile::new_srgb()
+        }
+        None => ColorProfile::new_srgb(),
+    };
+    let (larghezza, altezza) = (img.width(), img.height());
+    let sorg = img.to_rgb32f().into_raw();
+    let mut rgb = vec![0.0; sorg.len()];
+    sorgente
+        .create_transform_f32(
+            Layout::Rgb,
+            &rec2020_lineare(),
+            Layout::Rgb,
+            TransformOptions::default(),
+        )
+        .map_err(errore)?
+        .transform(&sorg, &mut rgb)
+        .map_err(errore)?;
+    Ok(Immagine {
+        larghezza,
+        altezza,
+        rgb,
+        avviso,
+    })
+}
+
+impl Immagine {
+    /// Applica le regolazioni della scena a ogni pixel (riferimento su CPU, un solo thread).
+    pub fn regola(&mut self, r: &Regolazioni) {
+        if r.e_neutra() {
+            return;
+        }
+        for p in self.rgb.chunks_exact_mut(3) {
+            p.copy_from_slice(&r.applica([p[0], p[1], p[2]]));
+        }
+    }
+}
+
+/// Scrive su un file temporaneo accanto alla destinazione e lo rinomina solo a scrittura finita.
+/// Se qualcosa va storto, o si annulla, il temporaneo sparisce e la destinazione resta com'era.
+struct Temporaneo {
+    percorso: PathBuf,
+    fatto: bool,
+}
+
+impl Drop for Temporaneo {
+    fn drop(&mut self) {
+        if !self.fatto {
+            let _ = fs::remove_file(&self.percorso);
+        }
+    }
+}
+
+/// Scrittore che si interrompe appena l'esportazione viene annullata.
+struct Annullabile<'a, W> {
+    w: W,
+    annulla: &'a AtomicBool,
+}
+
+impl<W: Write> Write for Annullabile<'_, W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if self.annulla.load(Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.w.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+}
+
+impl<W: Seek> Seek for Annullabile<'_, W> {
+    fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
+        self.w.seek(p)
+    }
+}
+
+/// Stessa cartella della destinazione, nome nascosto: `rename` resta nello stesso volume.
+fn nome_temporaneo(dest: &Path) -> PathBuf {
+    let nome = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    dest.with_file_name(format!(".{nome}.{}.tmp", std::process::id()))
+}
+
+/// Percorso con i collegamenti simbolici sciolti anche quando il file non esiste ancora.
+fn canonico(p: &Path) -> io::Result<PathBuf> {
+    match p.file_name() {
+        Some(nome) if !p.exists() => {
+            let cartella = p
+                .parent()
+                .filter(|c| !c.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            Ok(fs::canonicalize(cartella)?.join(nome))
+        }
+        _ => fs::canonicalize(p),
+    }
+}
+
+fn controlla_destinazione(dest: &Path, u: &Uscita) -> Result<(), Errore> {
+    let d = canonico(dest).map_err(|e| Errore(format!("destinazione non raggiungibile: {e}")))?;
+    for p in u.protetti {
+        if fs::canonicalize(p).is_ok_and(|c| c == d) {
+            return Err(Errore(format!(
+                "{} è un originale: l'esportazione non lo scrive mai",
+                dest.display()
+            )));
+        }
+    }
+    // shortcut: fra questo controllo e il rename un altro programma può creare il file; basta per un uso da una sola app
+    if dest.exists() && !u.sovrascrivi {
+        return Err(Errore(format!("{} esiste già", dest.display())));
+    }
+    Ok(())
+}
+
+/// Codifica con la curva sRGB (anche Display P3 usa quella) e arrotonda; fuori gamut si taglia.
+fn codifica(
+    img: &Immagine,
+    spazio: Spazio,
+    lato: Option<u32>,
+    annulla: &AtomicBool,
+) -> Result<(u32, u32, Vec<f32>), Errore> {
+    let (mut l, mut a, mut rgb) = (
+        img.larghezza,
+        img.altezza,
+        std::borrow::Cow::Borrowed(&img.rgb),
+    );
+    if let Some(lato) = lato.filter(|&n| n > 0 && n < l.max(a)) {
+        let f = f64::from(lato) / f64::from(l.max(a));
+        let (nl, na) = (
+            ((f64::from(l) * f).round() as u32).max(1),
+            ((f64::from(a) * f).round() as u32).max(1),
+        );
+        let src = ImageBuffer::<Px<f32>, _>::from_raw(l, a, rgb.to_vec())
+            .ok_or_else(|| errore("buffer non valido"))?;
+        // shortcut: il ridimensionamento non si può fermare a metà, solo prima e dopo
+        if annulla.load(Relaxed) {
+            return Err(errore("annullata"));
+        }
+        rgb = std::borrow::Cow::Owned(
+            imageops::resize(&src, nl, na, FilterType::Lanczos3).into_raw(),
+        );
+        (l, a) = (nl, na);
+    }
+    let m = if spazio == Spazio::Srgb {
+        REC2020_A_SRGB
+    } else {
+        REC2020_A_P3
+    };
+    let mut out = Vec::with_capacity(rgb.len());
+    for riga in rgb.chunks(3 * l as usize * 64) {
+        if annulla.load(Relaxed) {
+            return Err(errore("annullata"));
+        }
+        for p in riga.chunks_exact(3) {
+            let c: Rgb = per(&m, [p[0], p[1], p[2]]);
+            out.extend(c.map(|v| srgb_codifica(v.clamp(0.0, 1.0))));
+        }
+    }
+    Ok((l, a, out))
+}
+
+/// Scrive `img` (già regolata) in `dest`. Rifiuta una destinazione protetta o già esistente (salvo `sovrascrivi`).
+/// Quando `annulla` diventa vera si ferma e non lascia nulla.
+pub fn esporta(
+    img: &Immagine,
+    dest: &Path,
+    u: &Uscita,
+    annulla: &AtomicBool,
+) -> Result<(), Errore> {
+    controlla_destinazione(dest, u)?;
+    let (l, a, valori) = codifica(img, u.spazio, u.lato_lungo, annulla)?;
+    let icc = match u.spazio {
+        Spazio::Srgb => ColorProfile::new_srgb(),
+        Spazio::DisplayP3 => ColorProfile::new_display_p3(),
+    }
+    .encode()
+    .map_err(errore)?;
+
+    let sedici = matches!(
+        u.formato,
+        Formato::Png { sedici_bit: true } | Formato::Tiff { sedici_bit: true }
+    );
+    // image vuole i 16 bit nell'ordine di byte della macchina
+    let (byte, tipo): (Vec<u8>, _) = if sedici {
+        let v = valori
+            .iter()
+            .flat_map(|&v| ((v * 65535.0).round() as u16).to_ne_bytes())
+            .collect();
+        (v, ExtendedColorType::Rgb16)
+    } else {
+        (
+            valori.iter().map(|&v| (v * 255.0).round() as u8).collect(),
+            ExtendedColorType::Rgb8,
+        )
+    };
+
+    let mut tmp = Temporaneo {
+        percorso: nome_temporaneo(dest),
+        fatto: false,
+    };
+    let file = File::create_new(&tmp.percorso).map_err(errore)?;
+    let mut w = Annullabile {
+        w: BufWriter::new(file),
+        annulla,
+    };
+    let r = match u.formato {
+        Formato::Jpeg(q) => {
+            let mut e = JpegEncoder::new_with_quality(&mut w, q.clamp(1, 100));
+            e.set_icc_profile(icc).map_err(errore)?;
+            e.write_image(&byte, l, a, tipo)
+        }
+        Formato::Png { .. } => {
+            let mut e = PngEncoder::new(&mut w);
+            e.set_icc_profile(icc).map_err(errore)?;
+            e.write_image(&byte, l, a, tipo)
+        }
+        Formato::Tiff { .. } => {
+            let mut e = TiffEncoder::new(&mut w);
+            e.set_icc_profile(icc).map_err(errore)?;
+            e.write_image(&byte, l, a, tipo)
+        }
+    };
+    r.map_err(|e| {
+        if annulla.load(Relaxed) {
+            errore("annullata")
+        } else {
+            errore(e)
+        }
+    })?;
+    let file = w.w.into_inner().map_err(|e| errore(e.error()))?;
+    file.sync_all().map_err(errore)?;
+    drop(file);
+    fs::rename(&tmp.percorso, dest).map_err(errore)?;
+    tmp.fatto = true;
+    // salvare anche la cartella rende il rename duraturo; dove non si può (Windows) si lascia
+    if let Some(c) = dest.parent().filter(|c| !c.as_os_str().is_empty()) {
+        let _ = File::open(c).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod prove {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn cartella(nome: &str) -> PathBuf {
+        let c = std::env::temp_dir().join(format!("dodgeburn-{nome}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&c);
+        fs::create_dir_all(&c).unwrap();
+        c
+    }
+
+    /// PNG a 8 bit con il profilo dato (o nessuno), tutti i pixel uguali.
+    fn scrivi_png(p: &Path, px: [u8; 3], icc: Option<Vec<u8>>) {
+        let mut e = PngEncoder::new(File::create(p).unwrap());
+        if let Some(i) = icc {
+            e.set_icc_profile(i).unwrap();
+        }
+        e.write_image(&px.repeat(4), 2, 2, ExtendedColorType::Rgb8)
+            .unwrap();
+    }
+
+    fn uscita<'a>(formato: Formato, spazio: Spazio, protetti: &'a [&'a Path]) -> Uscita<'a> {
+        Uscita {
+            formato,
+            spazio,
+            lato_lungo: None,
+            protetti,
+            sovrascrivi: false,
+        }
+    }
+
+    fn leggi(p: &Path) -> (Vec<u8>, Option<Vec<u8>>) {
+        let mut d = ImageReader::open(p).unwrap().into_decoder().unwrap();
+        let icc = d.icc_profile().unwrap();
+        (
+            DynamicImage::from_decoder(d).unwrap().to_rgb8().into_raw(),
+            icc,
+        )
+    }
+
+    #[test]
+    fn la_matrice_p3_e_l_inversa() {
+        let i = crate::colore::prodotto(&REC2020_A_P3, &crate::colore::P3_A_REC2020);
+        for (r, riga) in i.iter().enumerate() {
+            for (c, v) in riga.iter().enumerate() {
+                assert!((v - f32::from(u8::from(r == c))).abs() < 1e-4, "{i:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn senza_profilo_e_srgb_e_il_giro_torna() {
+        let c = cartella("giro");
+        let (i, o) = (c.join("i.png"), c.join("o.png"));
+        scrivi_png(&i, [200, 100, 30], None);
+        let img = apri(&i).unwrap();
+        assert!(img.avviso.is_none());
+        esporta(
+            &img,
+            &o,
+            &uscita(Formato::Png { sedici_bit: false }, Spazio::Srgb, &[&i]),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let (px, icc) = leggi(&o);
+        assert_eq!(&px[..3], &[200, 100, 30]);
+        assert_eq!(icc.unwrap(), ColorProfile::new_srgb().encode().unwrap());
+    }
+
+    #[test]
+    fn rosso_srgb_in_p3_e_rosso_p3_in_srgb_si_taglia() {
+        let c = cartella("p3");
+        let (i, o, j, q) = (
+            c.join("i.png"),
+            c.join("o.png"),
+            c.join("j.png"),
+            c.join("q.jpg"),
+        );
+        scrivi_png(&i, [255, 0, 0], None);
+        let no = AtomicBool::new(false);
+        esporta(
+            &apri(&i).unwrap(),
+            &o,
+            &uscita(Formato::Png { sedici_bit: false }, Spazio::DisplayP3, &[&i]),
+            &no,
+        )
+        .unwrap();
+        let (px, icc) = leggi(&o);
+        // valori noti del rosso sRGB espresso in Display P3: 234, 51, 35
+        for (a, b) in px[..3].iter().zip([234u8, 51, 35]) {
+            assert!(a.abs_diff(b) <= 1, "{px:?}");
+        }
+        assert_eq!(
+            icc.unwrap(),
+            ColorProfile::new_display_p3().encode().unwrap()
+        );
+
+        // rosso P3 puro con il suo profilo: in P3 resta 255,0,0 (C6, con la tolleranza del JPEG), in sRGB esce dal gamut e si taglia
+        scrivi_png(
+            &j,
+            [255, 0, 0],
+            Some(ColorProfile::new_display_p3().encode().unwrap()),
+        );
+        let img = apri(&j).unwrap();
+        esporta(
+            &img,
+            &q,
+            &uscita(Formato::Jpeg(100), Spazio::DisplayP3, &[&j]),
+            &no,
+        )
+        .unwrap();
+        let (px, icc) = leggi(&q);
+        assert!(px[0] >= 250 && px[1] <= 6 && px[2] <= 6, "{px:?}");
+        assert_eq!(
+            icc.unwrap(),
+            ColorProfile::new_display_p3().encode().unwrap()
+        );
+        esporta(
+            &img,
+            &c.join("s.png"),
+            &uscita(Formato::Png { sedici_bit: false }, Spazio::Srgb, &[&j]),
+            &no,
+        )
+        .unwrap();
+        assert_eq!(leggi(&c.join("s.png")).0[..3], [255, 0, 0]);
+    }
+
+    #[test]
+    fn tiff_a_16_bit_ha_piu_di_50000_livelli() {
+        // C5: una sfumatura lunga 65536 pixel in grigio, esportata senza perdere i livelli
+        let c = cartella("tiff");
+        let n = 65536u32;
+        let rgb = (0..n)
+            .flat_map(|x| [crate::colore::srgb_decodifica(x as f32 / 65535.0); 3])
+            .collect();
+        let sorg = Immagine {
+            larghezza: n,
+            altezza: 1,
+            rgb,
+            avviso: None,
+        };
+        // dall'sRGB lineare al Rec. 2020 lineare, come farebbe apri()
+        let rgb = sorg
+            .rgb
+            .chunks_exact(3)
+            .flat_map(|p| per(&crate::colore::SRGB_A_REC2020, [p[0], p[1], p[2]]))
+            .collect();
+        let img = Immagine { rgb, ..sorg };
+        let o = c.join("o.tif");
+        esporta(
+            &img,
+            &o,
+            &uscita(Formato::Tiff { sedici_bit: true }, Spazio::Srgb, &[]),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let t = ImageReader::open(&o)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .to_rgb16()
+            .into_raw();
+        let mut verdi: Vec<u16> = t.chunks_exact(3).map(|p| p[1]).collect();
+        verdi.dedup();
+        assert!(verdi.len() > 50_000, "{}", verdi.len());
+    }
+
+    #[test]
+    fn rifiuta_originale_collegamento_e_file_esistente() {
+        let c = cartella("rifiuti");
+        let (i, e, a) = (c.join("i.png"), c.join("e.png"), c.join("a.png"));
+        scrivi_png(&i, [10, 20, 30], None);
+        scrivi_png(&e, [1, 2, 3], None);
+        let prima = fs::read(&i).unwrap();
+        let img = apri(&i).unwrap();
+        let no = AtomicBool::new(false);
+        let u = uscita(Formato::Png { sedici_bit: false }, Spazio::Srgb, &[]);
+        let proteggi = Uscita {
+            protetti: &[&i],
+            sovrascrivi: true,
+            ..u
+        };
+        // stesso file, anche con un percorso diverso e anche con il permesso di sovrascrivere (F2)
+        assert!(esporta(&img, &i, &proteggi, &no).is_err());
+        assert!(esporta(&img, &c.join(".").join("i.png"), &proteggi, &no).is_err());
+        #[cfg(unix)]
+        {
+            let l = c.join("l.png");
+            std::os::unix::fs::symlink(&i, &l).unwrap();
+            assert!(esporta(&img, &l, &proteggi, &no).is_err());
+        }
+        assert_eq!(fs::read(&i).unwrap(), prima);
+        // file che esiste: no senza permesso, sì con
+        assert!(esporta(&img, &e, &u, &no).is_err());
+        assert_eq!(leggi(&e).0[..3], [1, 2, 3]);
+        esporta(
+            &img,
+            &e,
+            &Uscita {
+                sovrascrivi: true,
+                ..u
+            },
+            &no,
+        )
+        .unwrap();
+        assert_eq!(leggi(&e).0[..3], [10, 20, 30]);
+        esporta(&img, &a, &u, &no).unwrap();
+        // nessun temporaneo rimasto
+        assert!(
+            fs::read_dir(&c).unwrap().all(|f| !f
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp"))
+        );
+    }
+
+    #[test]
+    fn annullare_non_lascia_nulla_e_non_tocca_il_file_che_c_era() {
+        let c = cartella("annulla");
+        let (i, o) = (c.join("i.png"), c.join("o.png"));
+        scrivi_png(&i, [10, 20, 30], None);
+        let img = apri(&i).unwrap();
+        let u = uscita(Formato::Png { sedici_bit: false }, Spazio::Srgb, &[]);
+        assert!(esporta(&img, &o, &u, &AtomicBool::new(true)).is_err());
+        assert!(!o.exists());
+        // anche con un file già presente e il permesso di sostituirlo
+        scrivi_png(&o, [1, 2, 3], None);
+        let prima = fs::read(&o).unwrap();
+        assert!(
+            esporta(
+                &img,
+                &o,
+                &Uscita {
+                    sovrascrivi: true,
+                    ..u
+                },
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&o).unwrap(), prima);
+        assert_eq!(fs::read_dir(&c).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn il_lato_lungo_riduce_e_non_ingrandisce() {
+        let img = Immagine {
+            larghezza: 40,
+            altezza: 20,
+            rgb: vec![0.2; 40 * 20 * 3],
+            avviso: None,
+        };
+        let no = AtomicBool::new(false);
+        let (l, a, v) = codifica(&img, Spazio::Srgb, Some(10), &no).unwrap();
+        assert_eq!((l, a, v.len()), (10, 5, 150));
+        assert_eq!(codifica(&img, Spazio::Srgb, Some(400), &no).unwrap().0, 40);
+    }
+
+    #[test]
+    fn profilo_illeggibile_si_dice() {
+        let c = cartella("icc");
+        let i = c.join("i.png");
+        scrivi_png(&i, [10, 20, 30], Some(vec![0; 40]));
+        assert!(apri(&i).unwrap().avviso.is_some());
+    }
+}
