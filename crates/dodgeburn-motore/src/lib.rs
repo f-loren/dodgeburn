@@ -3,6 +3,9 @@
 
 use std::fmt;
 
+pub mod colore;
+pub mod regolazioni;
+
 #[derive(Debug)]
 pub struct Errore(pub String);
 
