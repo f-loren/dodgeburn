@@ -182,6 +182,9 @@ fn le_bande_danno_lo_stesso_della_foto_intera() {
     };
     let intera = motore.sviluppa(&foto(), &r).unwrap();
     // 97 pixel × 12 byte × 7 righe: bande da 7 righe, l'ultima più corta
-    let a_bande = motore.sviluppa_a_bande(&foto(), &r, 97 * 12 * 7).unwrap();
+    let analisi = dodgeburn_motore::toni::analizza(&foto().rgb, 97, 83);
+    let a_bande = motore
+        .sviluppa_a_bande(&foto(), &r, Some(&analisi), 97 * 12 * 7)
+        .unwrap();
     assert_eq!(intera, a_bande);
 }

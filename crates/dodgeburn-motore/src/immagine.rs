@@ -234,6 +234,58 @@ fn controlla_destinazione(dest: &Path, u: &Uscita) -> Result<(), Errore> {
     Ok(())
 }
 
+impl Immagine {
+    /// Copia ridotta al lato lungo `lato`, filtrata in lineare; `None` se la foto è già più piccola.
+    fn ridotta_se_serve(
+        &self,
+        lato: u32,
+        annulla: &AtomicBool,
+    ) -> Result<Option<Immagine>, Errore> {
+        let (l, a) = (self.larghezza, self.altezza);
+        if lato == 0 || lato >= l.max(a) {
+            return Ok(None);
+        }
+        let f = f64::from(lato) / f64::from(l.max(a));
+        let (nl, na) = (
+            ((f64::from(l) * f).round() as u32).max(1),
+            ((f64::from(a) * f).round() as u32).max(1),
+        );
+        let src = ImageBuffer::<Px<f32>, _>::from_raw(l, a, self.rgb.clone())
+            .ok_or_else(|| errore("buffer non valido"))?;
+        // shortcut: il ridimensionamento non si può fermare a metà, solo prima e dopo
+        if annulla.load(Relaxed) {
+            return Err(errore("annullata"));
+        }
+        let rgb = imageops::resize(&src, nl, na, FilterType::Lanczos3).into_raw();
+        Ok(Some(Immagine {
+            larghezza: nl,
+            altezza: na,
+            rgb,
+            avviso: None,
+        }))
+    }
+
+    /// Copia al lato lungo `lato` (come la foto stessa se è già più piccola): l'anteprima su cui si muovono i cursori.
+    pub fn ridotta(&self, lato: u32) -> Immagine {
+        match self.ridotta_se_serve(lato, &AtomicBool::new(false)) {
+            Ok(Some(r)) => r,
+            _ => Immagine {
+                larghezza: self.larghezza,
+                altezza: self.altezza,
+                rgb: self.rgb.clone(),
+                avviso: None,
+            },
+        }
+    }
+
+    /// I pixel come RGB a 8 bit nello spazio dato, per mostrarli o scriverli.
+    pub fn in_8bit(&self, spazio: Spazio) -> Vec<u8> {
+        let (_, _, v) = codifica(self, spazio, None, &AtomicBool::new(false))
+            .expect("senza annullo non fallisce");
+        v.iter().map(|&x| (x * 255.0).round() as u8).collect()
+    }
+}
+
 /// Codifica con la curva sRGB (anche Display P3 usa quella) e arrotonda; fuori gamut si taglia.
 fn codifica(
     img: &Immagine,
@@ -241,28 +293,12 @@ fn codifica(
     lato: Option<u32>,
     annulla: &AtomicBool,
 ) -> Result<(u32, u32, Vec<f32>), Errore> {
-    let (mut l, mut a, mut rgb) = (
-        img.larghezza,
-        img.altezza,
-        std::borrow::Cow::Borrowed(&img.rgb),
-    );
-    if let Some(lato) = lato.filter(|&n| n > 0 && n < l.max(a)) {
-        let f = f64::from(lato) / f64::from(l.max(a));
-        let (nl, na) = (
-            ((f64::from(l) * f).round() as u32).max(1),
-            ((f64::from(a) * f).round() as u32).max(1),
-        );
-        let src = ImageBuffer::<Px<f32>, _>::from_raw(l, a, rgb.to_vec())
-            .ok_or_else(|| errore("buffer non valido"))?;
-        // shortcut: il ridimensionamento non si può fermare a metà, solo prima e dopo
-        if annulla.load(Relaxed) {
-            return Err(errore("annullata"));
-        }
-        rgb = std::borrow::Cow::Owned(
-            imageops::resize(&src, nl, na, FilterType::Lanczos3).into_raw(),
-        );
-        (l, a) = (nl, na);
-    }
+    let ridotta = match lato {
+        Some(n) => img.ridotta_se_serve(n, annulla)?,
+        None => None,
+    };
+    let img = ridotta.as_ref().unwrap_or(img);
+    let (l, a, rgb) = (img.larghezza, img.altezza, &img.rgb);
     let m = if spazio == Spazio::Srgb {
         REC2020_A_SRGB
     } else {

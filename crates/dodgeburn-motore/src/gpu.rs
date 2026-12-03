@@ -5,7 +5,7 @@
 
 use crate::immagine::Immagine;
 use crate::regolazioni::Regolazioni;
-use crate::toni::analizza;
+use crate::toni::{Analisi, analizza};
 use crate::{Errore, Motore, errore};
 
 const SHADER: &str = include_str!("shaders/regolazioni.wgsl");
@@ -17,26 +17,36 @@ fn byte(valori: &[u32]) -> Vec<u8> {
 impl Motore {
     /// Applica `r` a `img` sulla GPU e restituisce i pixel in Rec. 2020 lineare, tre `f32` per pixel.
     pub fn sviluppa(&self, img: &Immagine, r: &Regolazioni) -> Result<Vec<f32>, Errore> {
-        // metà del tetto: lascia margine ai buffer vicini
-        self.sviluppa_a_bande(
-            img,
-            r,
-            self.device.limits().max_storage_buffer_binding_size / 2,
-        )
+        let analisi = r
+            .serve_l_analisi()
+            .then(|| analizza(&img.rgb, img.larghezza as usize, img.altezza as usize));
+        self.sviluppa_con(img, r, analisi.as_ref())
     }
 
-    /// Come `sviluppa`, con bande di al più `tetto` byte (le prove lo abbassano per provare le bande).
+    /// Come `sviluppa` con l'analisi già misurata sulla stessa foto: l'interfaccia la misura una volta e poi
+    /// muove i cursori. Senza analisi alte luci, ombre e contrasto restano fermi.
+    pub fn sviluppa_con(
+        &self,
+        img: &Immagine,
+        r: &Regolazioni,
+        analisi: Option<&Analisi>,
+    ) -> Result<Vec<f32>, Errore> {
+        // metà del tetto: lascia margine ai buffer vicini
+        let tetto = self.device.limits().max_storage_buffer_binding_size / 2;
+        self.sviluppa_a_bande(img, r, analisi, tetto)
+    }
+
+    /// Come `sviluppa_con`, con bande di al più `tetto` byte (le prove lo abbassano per provare le bande).
     pub fn sviluppa_a_bande(
         &self,
         img: &Immagine,
         r: &Regolazioni,
+        analisi: Option<&Analisi>,
         tetto: u64,
     ) -> Result<Vec<f32>, Errore> {
         let (l, a) = (img.larghezza as usize, img.altezza as usize);
-        let analisi = r.serve_l_analisi().then(|| analizza(&img.rgb, l, a));
-        let (guida, (cl, ca)) = analisi.as_ref().map_or((&[0.0][..], (1, 1)), |x| x.celle());
+        let (guida, (cl, ca)) = analisi.map_or((&[0.0][..], (1, 1)), |x| x.celle());
         let p = analisi
-            .as_ref()
             .map(|x| x.percentili(r.esposizione))
             .unwrap_or(crate::toni::Percentili {
                 p005: 0.0,
@@ -46,22 +56,23 @@ impl Motore {
                 p995: 0.0,
             });
 
-        let modulo = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: None,
-                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-            });
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: None,
-                layout: None,
-                module: &modulo,
-                entry_point: Some("sviluppa"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+        let pipeline = self.sviluppo.get_or_init(|| {
+            let modulo = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: None,
+                    source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+                });
+            self.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    module: &modulo,
+                    entry_point: Some("sviluppa"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+        });
         let buffer = |dimensione: u64, uso| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -142,7 +153,7 @@ impl Motore {
             let mut enc = self.device.create_command_encoder(&Default::default());
             {
                 let mut passo = enc.begin_compute_pass(&Default::default());
-                passo.set_pipeline(&pipeline);
+                passo.set_pipeline(pipeline);
                 passo.set_bind_group(0, &gruppo, &[]);
                 passo.dispatch_workgroups((l as u32).div_ceil(8), (righe as u32).div_ceil(8), 1);
             }
