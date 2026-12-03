@@ -152,6 +152,11 @@ pub fn analizza(rgb: &[f32], larghezza: usize, altezza: usize) -> Analisi {
 }
 
 impl Analisi {
+    /// Le celle della guida, riga dopo riga, e quante sono (larghezza, altezza): per caricarle sulla GPU.
+    pub fn celle(&self) -> (&[f32], (usize, usize)) {
+        (&self.guida, self.celle)
+    }
+
     /// Percentili spostati dell'esposizione dell'utente (in stop, entro ±5 come in CalibRaw).
     pub fn percentili(&self, esposizione: f32) -> Percentili {
         let o = esposizione.clamp(-5.0, 5.0);

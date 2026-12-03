@@ -1,0 +1,168 @@
+//! Le regolazioni e i toni su GPU (compute wgpu): lo stesso calcolo di `Regolazioni::applica`, a bande di
+//! righe perché un buffer di memoria della GPU ha un tetto (128 MiB di base, meno di una foto da 24 MP in f32).
+//! Percentili e guida dei toni si misurano ancora sulla CPU (`toni::analizza`) e si caricano.
+//! shortcut: analisi sulla CPU e foto che passa da un buffer, non da una texture; da cambiare quando la foto va a schermo.
+
+use crate::immagine::Immagine;
+use crate::regolazioni::Regolazioni;
+use crate::toni::analizza;
+use crate::{Errore, Motore, errore};
+
+const SHADER: &str = include_str!("shaders/regolazioni.wgsl");
+
+fn byte(valori: &[u32]) -> Vec<u8> {
+    valori.iter().flat_map(|v| v.to_ne_bytes()).collect()
+}
+
+impl Motore {
+    /// Applica `r` a `img` sulla GPU e restituisce i pixel in Rec. 2020 lineare, tre `f32` per pixel.
+    pub fn sviluppa(&self, img: &Immagine, r: &Regolazioni) -> Result<Vec<f32>, Errore> {
+        // metà del tetto: lascia margine ai buffer vicini
+        self.sviluppa_a_bande(
+            img,
+            r,
+            self.device.limits().max_storage_buffer_binding_size / 2,
+        )
+    }
+
+    /// Come `sviluppa`, con bande di al più `tetto` byte (le prove lo abbassano per provare le bande).
+    pub fn sviluppa_a_bande(
+        &self,
+        img: &Immagine,
+        r: &Regolazioni,
+        tetto: u64,
+    ) -> Result<Vec<f32>, Errore> {
+        let (l, a) = (img.larghezza as usize, img.altezza as usize);
+        let analisi = r.serve_l_analisi().then(|| analizza(&img.rgb, l, a));
+        let (guida, (cl, ca)) = analisi.as_ref().map_or((&[0.0][..], (1, 1)), |x| x.celle());
+        let p = analisi
+            .as_ref()
+            .map(|x| x.percentili(r.esposizione))
+            .unwrap_or(crate::toni::Percentili {
+                p005: 0.0,
+                p05: 0.0,
+                p50: 0.0,
+                p95: 0.0,
+                p995: 0.0,
+            });
+
+        let modulo = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &modulo,
+                entry_point: Some("sviluppa"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let buffer = |dimensione: u64, uso| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: dimensione,
+                usage: uso,
+                mapped_at_creation: false,
+            })
+        };
+        let dal_cpu = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let b_guida = buffer((guida.len() * 4) as u64, dal_cpu);
+        self.queue.write_buffer(
+            &b_guida,
+            0,
+            &byte(&guida.iter().map(|v| v.to_bits()).collect::<Vec<_>>()),
+        );
+        let b_param = buffer(22 * 4, dal_cpu);
+
+        let righe_per_banda = ((tetto / (l as u64 * 12)) as usize).clamp(1, a);
+        let mut fuori = Vec::with_capacity(img.rgb.len());
+        for y0 in (0..a).step_by(righe_per_banda) {
+            let righe = righe_per_banda.min(a - y0);
+            let n = (l * righe * 3) as u64 * 4;
+            let b_in = buffer(n, dal_cpu);
+            let b_out = buffer(
+                n,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            );
+            let b_lettura = buffer(
+                n,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            );
+            let banda: Vec<u32> = img.rgb[y0 * l * 3..(y0 + righe) * l * 3]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            self.queue.write_buffer(&b_in, 0, &byte(&banda));
+            let intero = [
+                l as u32,
+                a as u32,
+                y0 as u32,
+                righe as u32,
+                cl as u32,
+                ca as u32,
+                u32::from(analisi.is_some()),
+                0,
+            ];
+            let reali = [
+                r.temperatura,
+                r.tinta,
+                r.esposizione,
+                r.saturazione,
+                r.vividezza,
+                r.contrasto,
+                r.alte_luci,
+                r.ombre,
+                r.punto_nero,
+                r.luminosita,
+                p.p05,
+                p.p50,
+                p.p95,
+                r.esposizione.clamp(-5.0, 5.0),
+            ];
+            let tutti: Vec<u32> = intero.into_iter().chain(reali.map(f32::to_bits)).collect();
+            self.queue.write_buffer(&b_param, 0, &byte(&tutti));
+
+            let gruppo = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[&b_param, &b_guida, &b_in, &b_out]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| wgpu::BindGroupEntry {
+                        binding: i as u32,
+                        resource: b.as_entire_binding(),
+                    })
+                    .collect::<Vec<_>>(),
+            });
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut passo = enc.begin_compute_pass(&Default::default());
+                passo.set_pipeline(&pipeline);
+                passo.set_bind_group(0, &gruppo, &[]);
+                passo.dispatch_workgroups((l as u32).div_ceil(8), (righe as u32).div_ceil(8), 1);
+            }
+            enc.copy_buffer_to_buffer(&b_out, 0, &b_lettura, 0, n);
+            self.queue.submit([enc.finish()]);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            b_lettura.map_async(wgpu::MapMode::Read, .., move |r| {
+                let _ = tx.send(r);
+            });
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(errore)?;
+            rx.recv().map_err(errore)?.map_err(errore)?;
+            let dati = b_lettura.get_mapped_range(..).map_err(errore)?;
+            fuori.extend(
+                dati.chunks_exact(4)
+                    .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
+            );
+        }
+        Ok(fuori)
+    }
+}

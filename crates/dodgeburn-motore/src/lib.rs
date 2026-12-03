@@ -4,6 +4,7 @@
 use std::fmt;
 
 pub mod colore;
+pub mod gpu;
 pub mod immagine;
 pub mod regolazioni;
 pub mod toni;
