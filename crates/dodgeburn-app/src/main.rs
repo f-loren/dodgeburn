@@ -1,16 +1,21 @@
-//! Finestra di Dodgeburn. Schermata 01 (Regola) con dati d'esempio.
-//! `dodgeburn-app --cattura <file.png>` salva la finestra dopo un secondo ed esce (prove automatiche).
+//! Finestra di Dodgeburn. Schermata 01 (Regola).
+//! `dodgeburn-app [foto.jpg|png|tif] [--imposta Nome=valore,...] [--cattura file.png]`: con una foto, i cursori
+//! partono dai valori di partenza e la foto si sviluppa sulla GPU a ogni modifica; senza, la schermata resta
+//! quella d'esempio. `--cattura` salva la finestra dopo un secondo ed esce (prove automatiche).
 
 mod dati;
 mod formato;
+mod sviluppo;
 
 use slint::{ComponentHandle, Model, VecModel};
 use std::rc::Rc;
+use sviluppo::Sviluppo;
 
 slint::include_modules!();
 
-/// Riempie la finestra con i dati d'esempio e collega i cursori.
-fn collega(ui: &Finestra) {
+/// Riempie la finestra con i dati d'esempio e collega i cursori. Con `sviluppo` i cursori partono dai valori di
+/// partenza e muovono la foto vera.
+fn collega(ui: &Finestra, sviluppo: Option<Rc<Sviluppo>>) -> Rc<[Rc<VecModel<Parametro>>; 3]> {
     ui.set_foto(dati::foto());
     ui.set_livelli(Rc::new(VecModel::from(dati::livelli())).into());
     ui.set_striscia(Rc::new(VecModel::from(dati::striscia())).into());
@@ -26,31 +31,99 @@ fn collega(ui: &Finestra) {
     );
     let modelli: Rc<[Rc<VecModel<Parametro>>; 3]> = Rc::new([b0, b1, b2].map(|b| {
         Rc::new(VecModel::from(
-            b.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            b.into_iter()
+                .map(|(mut p, f)| {
+                    if sviluppo.is_some() {
+                        p.valore = p.predefinito;
+                        p.testo = p.testo(&f);
+                    }
+                    p
+                })
+                .collect::<Vec<_>>(),
         ))
     }));
     ui.set_bianco(modelli[0].clone().into());
     ui.set_luce(modelli[1].clone().into());
     ui.set_colore(modelli[2].clone().into());
+    let finestra = ui.as_weak();
+    let mostra = {
+        let (sviluppo, modelli) = (sviluppo.clone(), modelli.clone());
+        move || {
+            if let (Some(s), Some(ui)) = (&sviluppo, finestra.upgrade()) {
+                match s.immagine(&sviluppo::regolazioni(&*modelli)) {
+                    Ok(img) => ui.set_foto(img),
+                    Err(e) => eprintln!("errore: {e}"),
+                }
+            }
+        }
+    };
+    mostra();
+    let dentro = modelli.clone();
     ui.on_modifica(move |blocco, i, v| {
+        let modelli = &dentro;
         let (blocco, i) = (blocco as usize, i as usize);
         let mut p = modelli[blocco].row_data(i).unwrap();
         p.valore = v.clamp(p.minimo, p.massimo);
         p.testo = p.testo(&formati[blocco][i]);
         modelli[blocco].set_row_data(i, p);
+        mostra();
     });
+    modelli
+}
+
+/// Muove il cursore `nome` a `valore` come farebbe chi lo trascina (per le catture automatiche).
+fn imposta(ui: &Finestra, modelli: &[Rc<VecModel<Parametro>>; 3], nome: &str, valore: f32) {
+    for (blocco, m) in modelli.iter().enumerate() {
+        if let Some(i) = m.iter().position(|p| p.etichetta == nome) {
+            return ui.invoke_modifica(blocco as i32, i as i32, valore);
+        }
+    }
+    panic!("nessun cursore si chiama {nome}");
 }
 
 fn main() {
     let ui = Finestra::new().unwrap();
-    collega(&ui);
-    let args: Vec<String> = std::env::args().collect();
-    if let [_, flag, file] = args.as_slice()
-        && flag == "--cattura"
-    {
+    let (mut foto, mut cattura, mut valori) = (None, None, Vec::new());
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--cattura" => cattura = args.next(),
+            "--imposta" => {
+                valori = args
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(String::from)
+                    .collect()
+            }
+            _ => foto = Some(a),
+        }
+    }
+    let sviluppo = foto.map(|f| {
+        Rc::new(
+            Sviluppo::apri(std::path::Path::new(&f)).unwrap_or_else(|e| {
+                eprintln!("errore: {f}: {e}");
+                std::process::exit(1)
+            }),
+        )
+    });
+    let modelli = collega(&ui, sviluppo);
+    for v in valori.iter().filter(|v| !v.is_empty()) {
+        let (nome, numero) = v.split_once('=').expect("--imposta vuole Nome=valore");
+        imposta(
+            &ui,
+            &modelli,
+            nome,
+            numero
+                .replace(',', ".")
+                .parse()
+                .expect("valore non numerico"),
+        );
+    }
+    if let Some(file) = cattura {
         // dimensione fissa: la cattura non deve dipendere dallo schermo della macchina
         ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
-        let (u, file) = (ui.as_weak(), file.clone());
+        let u = ui.as_weak();
         slint::Timer::single_shot(std::time::Duration::from_secs(1), move || {
             let img = u.upgrade().unwrap().window().take_snapshot().unwrap();
             let f = std::fs::File::create(&file).unwrap();
@@ -67,7 +140,8 @@ fn main() {
     ui.run().unwrap();
 }
 
-#[cfg(test)]
+// Le prove cercano gli elementi per tipo e nome, e quelle informazioni (build.rs) ci sono solo in debug.
+#[cfg(all(test, debug_assertions))]
 mod prove {
     use super::*;
     use i_slint_backend_testing::{ElementHandle, init_no_event_loop};
@@ -75,7 +149,7 @@ mod prove {
     fn nuova() -> Finestra {
         init_no_event_loop();
         let ui = Finestra::new().unwrap();
-        collega(&ui);
+        collega(&ui, None);
         ui.show().unwrap(); // i cursori nei cicli esistono solo dopo il primo layout
         ui
     }

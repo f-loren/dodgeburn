@@ -234,6 +234,75 @@ fn controlla_destinazione(dest: &Path, u: &Uscita) -> Result<(), Errore> {
     Ok(())
 }
 
+impl Immagine {
+    /// Copia ridotta al lato lungo `lato`, filtrata in lineare; `None` se la foto è già più piccola.
+    fn ridotta_se_serve(
+        &self,
+        lato: u32,
+        annulla: &AtomicBool,
+    ) -> Result<Option<Immagine>, Errore> {
+        let (l, a) = (self.larghezza, self.altezza);
+        if lato == 0 || lato >= l.max(a) {
+            return Ok(None);
+        }
+        let f = f64::from(lato) / f64::from(l.max(a));
+        let (nl, na) = (
+            ((f64::from(l) * f).round() as u32).max(1),
+            ((f64::from(a) * f).round() as u32).max(1),
+        );
+        let src = ImageBuffer::<Px<f32>, _>::from_raw(l, a, self.rgb.clone())
+            .ok_or_else(|| errore("buffer non valido"))?;
+        // shortcut: il ridimensionamento non si può fermare a metà, solo prima e dopo
+        if annulla.load(Relaxed) {
+            return Err(errore("annullata"));
+        }
+        let rgb = imageops::resize(&src, nl, na, FilterType::Lanczos3).into_raw();
+        Ok(Some(Immagine {
+            larghezza: nl,
+            altezza: na,
+            rgb,
+            avviso: None,
+        }))
+    }
+
+    /// Copia al lato lungo `lato` (come la foto stessa se è già più piccola): l'anteprima su cui si muovono i cursori.
+    pub fn ridotta(&self, lato: u32) -> Immagine {
+        match self.ridotta_se_serve(lato, &AtomicBool::new(false)) {
+            Ok(Some(r)) => r,
+            _ => Immagine {
+                larghezza: self.larghezza,
+                altezza: self.altezza,
+                rgb: self.rgb.clone(),
+                avviso: None,
+            },
+        }
+    }
+
+    /// I pixel come RGB a 8 bit nello spazio dato, per mostrarli (non per scriverli: l'uscita passa da `codifica`).
+    /// shortcut: la curva sRGB va per tabella da 16384 voci (scarto sotto 0,3 livelli, a 8 bit) perché `powf`
+    /// su ogni canale costava 30 ms su un'anteprima da 1600 px; da rifare sulla GPU quando la foto va a texture.
+    pub fn in_8bit(&self, spazio: Spazio) -> Vec<u8> {
+        const N: usize = 16384;
+        static TABELLA: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let tabella = TABELLA.get_or_init(|| {
+            (0..N)
+                .map(|i| (srgb_codifica(i as f32 / (N - 1) as f32) * 255.0).round() as u8)
+                .collect()
+        });
+        let m = if spazio == Spazio::Srgb {
+            REC2020_A_SRGB
+        } else {
+            REC2020_A_P3
+        };
+        let mut out = Vec::with_capacity(self.rgb.len());
+        for p in self.rgb.chunks_exact(3) {
+            let c: Rgb = per(&m, [p[0], p[1], p[2]]);
+            out.extend(c.map(|v| tabella[(v.clamp(0.0, 1.0) * (N - 1) as f32).round() as usize]));
+        }
+        out
+    }
+}
+
 /// Codifica con la curva sRGB (anche Display P3 usa quella) e arrotonda; fuori gamut si taglia.
 fn codifica(
     img: &Immagine,
@@ -241,28 +310,12 @@ fn codifica(
     lato: Option<u32>,
     annulla: &AtomicBool,
 ) -> Result<(u32, u32, Vec<f32>), Errore> {
-    let (mut l, mut a, mut rgb) = (
-        img.larghezza,
-        img.altezza,
-        std::borrow::Cow::Borrowed(&img.rgb),
-    );
-    if let Some(lato) = lato.filter(|&n| n > 0 && n < l.max(a)) {
-        let f = f64::from(lato) / f64::from(l.max(a));
-        let (nl, na) = (
-            ((f64::from(l) * f).round() as u32).max(1),
-            ((f64::from(a) * f).round() as u32).max(1),
-        );
-        let src = ImageBuffer::<Px<f32>, _>::from_raw(l, a, rgb.to_vec())
-            .ok_or_else(|| errore("buffer non valido"))?;
-        // shortcut: il ridimensionamento non si può fermare a metà, solo prima e dopo
-        if annulla.load(Relaxed) {
-            return Err(errore("annullata"));
-        }
-        rgb = std::borrow::Cow::Owned(
-            imageops::resize(&src, nl, na, FilterType::Lanczos3).into_raw(),
-        );
-        (l, a) = (nl, na);
-    }
+    let ridotta = match lato {
+        Some(n) => img.ridotta_se_serve(n, annulla)?,
+        None => None,
+    };
+    let img = ridotta.as_ref().unwrap_or(img);
+    let (l, a, rgb) = (img.larghezza, img.altezza, &img.rgb);
     let m = if spazio == Spazio::Srgb {
         REC2020_A_SRGB
     } else {
@@ -358,6 +411,25 @@ pub fn esporta(
 
 #[cfg(test)]
 mod prove {
+    #[test]
+    fn l_8bit_per_tabella_torna_con_la_curva_esatta() {
+        let rgb: Vec<f32> = (0..3000).map(|i| (i as f32 / 2999.0).powi(3)).collect();
+        let img = Immagine {
+            larghezza: 1000,
+            altezza: 1,
+            rgb,
+            avviso: None,
+        };
+        let (_, _, esatto) = codifica(&img, Spazio::Srgb, None, &AtomicBool::new(false)).unwrap();
+        for (a, b) in img.in_8bit(Spazio::Srgb).iter().zip(&esatto) {
+            assert!(
+                (*a as f32 - b * 255.0).abs() <= 0.8,
+                "{a} contro {}",
+                b * 255.0
+            );
+        }
+    }
+
     use super::*;
     use std::sync::atomic::AtomicBool;
 
