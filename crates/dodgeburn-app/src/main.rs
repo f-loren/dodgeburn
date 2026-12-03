@@ -140,7 +140,8 @@ fn main() {
     ui.run().unwrap();
 }
 
-#[cfg(test)]
+// Le prove cercano gli elementi per tipo e nome, e quelle informazioni (build.rs) ci sono solo in debug.
+#[cfg(all(test, debug_assertions))]
 mod prove {
     use super::*;
     use i_slint_backend_testing::{ElementHandle, init_no_event_loop};
