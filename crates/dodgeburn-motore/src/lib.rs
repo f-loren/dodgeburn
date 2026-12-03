@@ -4,6 +4,7 @@
 use std::fmt;
 
 pub mod colore;
+pub mod immagine;
 pub mod regolazioni;
 
 #[derive(Debug)]
