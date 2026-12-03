@@ -6,6 +6,7 @@ use std::fmt;
 pub mod colore;
 pub mod immagine;
 pub mod regolazioni;
+pub mod toni;
 
 #[derive(Debug)]
 pub struct Errore(pub String);
