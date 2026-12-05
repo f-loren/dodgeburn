@@ -83,11 +83,17 @@ fn imposta(ui: &Finestra, modelli: &[Rc<VecModel<Parametro>>; 3], nome: &str, va
 
 fn main() {
     let ui = Finestra::new().unwrap();
-    let (mut foto, mut cattura, mut valori) = (None, None, Vec::new());
+    let (mut foto, mut cattura, mut valori, mut misura) = (None, None, Vec::new(), (1440.0, 900.0));
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--cattura" => cattura = args.next(),
+            "--dimensione" => {
+                let d = args.next().unwrap_or_default();
+                let (l, a) = d.split_once('x').expect("--dimensione vuole LxA");
+                misura = (l.parse().expect("larghezza"), a.parse().expect("altezza"));
+            }
+            "--senza-pannelli" => ui.set_alterna(true),
             "--imposta" => {
                 valori = args
                     .next()
@@ -122,7 +128,8 @@ fn main() {
     }
     if let Some(file) = cattura {
         // dimensione fissa: la cattura non deve dipendere dallo schermo della macchina
-        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        ui.window()
+            .set_size(slint::LogicalSize::new(misura.0, misura.1));
         let u = ui.as_weak();
         slint::Timer::single_shot(std::time::Duration::from_secs(1), move || {
             let img = u.upgrade().unwrap().window().take_snapshot().unwrap();
@@ -170,6 +177,25 @@ mod prove {
         e.invoke_accessible_decrement_action();
         e.invoke_accessible_decrement_action();
         assert_eq!(e.accessible_value().unwrap(), "+0,30");
+    }
+
+    fn premi_tab(ui: &Finestra) {
+        use slint::platform::{Key, WindowEvent};
+        let text: slint::SharedString = Key::Tab.into();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    }
+
+    #[test]
+    fn tab_nasconde_e_rimostra_i_pannelli() {
+        let ui = nuova();
+        assert!(!ui.get_alterna());
+        premi_tab(&ui);
+        assert!(ui.get_alterna());
+        premi_tab(&ui);
+        assert!(!ui.get_alterna());
     }
 
     #[test]

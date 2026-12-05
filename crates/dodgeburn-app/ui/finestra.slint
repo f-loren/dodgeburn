@@ -145,8 +145,7 @@ export component Finestra inherits Window {
     title: "Dodgeburn";
     preferred-width: 1440px;
     preferred-height: 900px;
-    // Sotto questa larghezza la barra non ci sta; i pannelli nascondibili (Tab) arrivano dopo (DESIGN.md §9).
-    min-width: 1400px;
+    min-width: 800px;
     min-height: 700px;
     background: Tema.fondo;
     default-font-family: Tema.carattere;
@@ -172,26 +171,55 @@ export component Finestra inherits Window {
     in property <string> fusione: "Normale";
     in property <string> nome-livello: "Sviluppo";
     in-out property <int> strumento: 0;
+    // Tab nasconde i pannelli e li rimostra.
+    in-out property <bool> alterna: false;
     callback modifica(/* blocco */ int, /* indice */ int, /* valore */ float);
+
+    // Adattamento alla finestra (scelta di Lorenzo: pannelli di misura piena che si nascondono a scatti):
+    // Livelli sparisce sotto 1100 px; Regolazioni resta fino al minimo di 800 px. Tab nasconde o mostra i pannelli.
+    // La foto sta sempre intera nello spazio che resta (R42).
+    // shortcut: sotto 1100 px Livelli non si può rimostrare (servirebbe un cassetto); da fare con le schermate 02-03.
+    private property <bool> livelli-visibili: root.width >= 1100px && !root.alterna;
+    private property <bool> regolazioni-visibili: !root.alterna;
+    private property <length> l-livelli: Tema.larghezza-livelli;
+    private property <length> l-regolazioni: Tema.larghezza-regolazioni;
+    private property <length> sinistra: root.livelli-visibili ? root.l-livelli + 2 * Tema.distanza : Tema.distanza;
+    private property <length> destra: root.regolazioni-visibili ? root.l-regolazioni + 2 * Tema.distanza : Tema.distanza;
+    private property <length> l-barra: root.width - root.sinistra - root.destra;
+    private property <bool> barra-stretta: root.l-barra < 640px;
 
     private property <image> i-occhio: @image-url("../assets/icone/eye.svg");
     private property <image> i-lucchetto: @image-url("../assets/icone/lock.svg");
     private property <image> i-regola: @image-url("../assets/icone/sliders-horizontal.svg");
     private property <image> i-freccia: @image-url("../assets/icone/chevron-down.svg");
 
-    Image {
+    // Avvolge tutto: i tasti non gestiti da un cursore salgono fin qui anche dopo un clic su un pannello.
+    FocusScope {
         width: 100%;
         height: 100%;
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if e.text == Key.Tab { root.alterna = !root.alterna; return accept; }
+            reject
+        }
+
+    // La foto intera fra barra, striscia e pannelli
+    Image {
+        x: root.sinistra;
+        y: 2 * Tema.distanza + Tema.altezza-barra;
+        width: root.l-barra;
+        height: parent.height - self.y - 2 * Tema.distanza - Tema.altezza-striscia;
         source: root.foto;
-        image-fit: cover;
+        image-fit: contain;
         accessible-role: image;
         accessible-label: "Foto aperta";
     }
 
     // Sinistra: livelli
     Vetro {
+        visible: root.livelli-visibili;
         x: Tema.distanza; y: Tema.distanza;
-        width: Tema.larghezza-livelli;
+        width: root.l-livelli;
         height: parent.height - 2 * Tema.distanza;
         accessible-role: groupbox;
         accessible-label: "Livelli";
@@ -257,8 +285,8 @@ export component Finestra inherits Window {
 
     // In alto: barra
     Vetro {
-        x: 296px; y: Tema.distanza;
-        width: parent.width - 296px - 320px;
+        x: root.sinistra; y: Tema.distanza;
+        width: root.l-barra;
         height: Tema.altezza-barra;
         border-radius: Tema.r-barra;
         accessible-role: groupbox;
@@ -267,7 +295,7 @@ export component Finestra inherits Window {
             padding-left: Tema.margine;
             padding-right: 8px;
             spacing: 6px;
-            VerticalLayout {
+            if !root.barra-stretta: VerticalLayout {
                 preferred-width: 190px;
                 min-width: 96px;
                 alignment: center;
@@ -287,9 +315,9 @@ export component Finestra inherits Window {
             Rectangle { }
             PulsanteIcona { icona: @image-url("../assets/icone/undo-2.svg"); nome: "Annulla"; y: (parent.height - self.height) / 2; }
             PulsanteIcona { icona: @image-url("../assets/icone/redo-2.svg"); nome: "Ripeti"; y: (parent.height - self.height) / 2; }
-            Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
-            PulsanteIcona { icona: @image-url("../assets/icone/columns-2.svg"); nome: "Mostra originale"; y: (parent.height - self.height) / 2; }
-            Rectangle {
+            if !root.barra-stretta: Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
+            if root.l-barra >= 520px: PulsanteIcona { icona: @image-url("../assets/icone/columns-2.svg"); nome: "Mostra originale"; y: (parent.height - self.height) / 2; }
+            if !root.barra-stretta: Rectangle {
                 width: 74px;
                 accessible-role: button;
                 accessible-label: "Zoom " + root.zoom;
@@ -308,9 +336,10 @@ export component Finestra inherits Window {
 
     // A destra: regolazioni
     Vetro {
-        x: parent.width - Tema.larghezza-regolazioni - Tema.distanza;
+        visible: root.regolazioni-visibili;
+        x: parent.width - root.l-regolazioni - Tema.distanza;
         y: Tema.distanza;
-        width: Tema.larghezza-regolazioni;
+        width: root.l-regolazioni;
         height: parent.height - 2 * Tema.distanza;
         accessible-role: groupbox;
         accessible-label: "Regolazioni";
@@ -373,9 +402,9 @@ export component Finestra inherits Window {
 
     // In basso: striscia delle foto della cartella
     Vetro {
-        x: 296px;
+        x: root.sinistra;
         y: parent.height - Tema.distanza - Tema.altezza-striscia;
-        width: parent.width - 296px - 320px;
+        width: root.l-barra;
         height: Tema.altezza-striscia;
         border-radius: Tema.r-barra;
         clip: true;
@@ -421,5 +450,6 @@ export component Finestra inherits Window {
             width: 56px;
             background: @linear-gradient(90deg, Tema.vetro-pieno.transparentize(1) 0%, Tema.vetro-pieno 100%);
         }
+    }
     }
 }
