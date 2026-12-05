@@ -35,6 +35,8 @@ pub struct Motore {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub adattatore: wgpu::AdapterInfo,
+    /// La pipeline di `sviluppa`: compilarla costa, si fa una volta.
+    sviluppo: std::sync::OnceLock<wgpu::ComputePipeline>,
 }
 
 const SHADER: &str = "
@@ -70,6 +72,7 @@ impl Motore {
             adattatore: adapter.get_info(),
             device,
             queue,
+            sviluppo: Default::default(),
         })
     }
 

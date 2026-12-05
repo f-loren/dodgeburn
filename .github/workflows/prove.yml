@@ -47,6 +47,9 @@ jobs:
       - name: Finestra
         shell: bash
         run: ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- --cattura cattura-finestra-${{ matrix.nome }}.png
+      - name: Finestra con una foto vera sviluppata sulla GPU
+        shell: bash
+        run: ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- crates/dodgeburn-app/demo/hero.jpg --imposta "Esposizione=0.6,Ombre=60,Alte luci=-50,Saturazione=25" --cattura cattura-foto-${{ matrix.nome }}.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:
