@@ -199,6 +199,30 @@ mod prove {
     }
 
     #[test]
+    fn il_pannello_di_destra_scorre_quando_non_ci_sta() {
+        use slint::platform::WindowEvent;
+        use slint::{LogicalPosition, LogicalSize};
+        let ui = nuova();
+        ui.window().set_size(LogicalSize::new(1440.0, 700.0));
+        assert!(
+            ui.get_corsa_regolazioni() > 0.0,
+            "a 700 px di altezza il pannello non ci sta"
+        );
+        let sopra = LogicalPosition::new(1300.0, 400.0);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: sopra });
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: sopra,
+            delta_x: 0.0,
+            delta_y: -300.0,
+        });
+        assert!(
+            ui.get_scorrimento_regolazioni() < -50.0,
+            "la rotella non ha mosso il pannello"
+        );
+    }
+
+    #[test]
     fn il_valore_non_esce_dalla_corsa() {
         let ui = nuova();
         let e = cursore(&ui, "Vividezza");
