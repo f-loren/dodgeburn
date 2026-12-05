@@ -203,6 +203,8 @@ fn main() {
                 misura = (l.parse().expect("larghezza"), a.parse().expect("altezza"));
             }
             "--senza-pannelli" => ui.set_alterna(true),
+            // per le catture: la riga sotto il nome del file
+            "--stato" => ui.set_stato_salvataggio(args.next().unwrap_or_default().into()),
             "--imposta" => {
                 valori = args
                     .next()
@@ -337,6 +339,36 @@ mod prove {
         };
         assert_eq!((valore("Esposizione"), valore("Ombre")), (0.5, 40.0));
         assert!((valore("Temperatura") - 5350.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn la_barra_tiene_lo_stato_e_il_pulsante_esporta_a_ogni_larghezza() {
+        let ui = nuova();
+        ui.set_stato_salvataggio("Modifiche non salvate".into());
+        for larghezza in [
+            800.0, 900.0, 967.0, 968.0, 1000.0, 1099.0, 1100.0, 1255.0, 1256.0, 1440.0,
+        ] {
+            ui.window()
+                .set_size(slint::LogicalSize::new(larghezza, 760.0));
+            let barra = cursore_gruppo(&ui, "Barra degli strumenti");
+            let (bx, bl) = (barra.absolute_position().x, barra.size().width);
+            for nome in ["Modifiche non salvate", "Esporta…"] {
+                let e = ElementHandle::find_by_accessible_label(&ui, nome)
+                    .next()
+                    .unwrap_or_else(|| panic!("a {larghezza} px manca «{nome}»"));
+                let (x, l) = (e.absolute_position().x, e.size().width);
+                assert!(
+                    x >= bx && x + l <= bx + bl + 0.5,
+                    "a {larghezza} px «{nome}» esce dalla barra: {x}+{l} contro {bx}+{bl}"
+                );
+            }
+        }
+    }
+
+    fn cursore_gruppo(ui: &Finestra, nome: &str) -> ElementHandle {
+        ElementHandle::find_by_accessible_label(ui, nome)
+            .next()
+            .unwrap_or_else(|| panic!("manca {nome}"))
     }
 
     #[test]
