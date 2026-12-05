@@ -50,6 +50,11 @@ jobs:
       - name: Finestra con una foto vera sviluppata sulla GPU
         shell: bash
         run: ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- crates/dodgeburn-app/demo/hero.jpg --imposta "Esposizione=0.6,Ombre=60,Alte luci=-50,Saturazione=25" --cattura cattura-foto-${{ matrix.nome }}.png
+      - name: Finestra stretta (Livelli nascosto) e senza pannelli
+        shell: bash
+        run: |
+          ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- crates/dodgeburn-app/demo/hero.jpg --dimensione 1000x760 --cattura cattura-stretta-${{ matrix.nome }}.png
+          ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- crates/dodgeburn-app/demo/hero.jpg --senza-pannelli --cattura cattura-senza-pannelli-${{ matrix.nome }}.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:
