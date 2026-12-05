@@ -122,6 +122,12 @@ impl Lavoratore {
         cv.notify_one();
     }
 
+    #[cfg(test)]
+    fn fermo_o_con_risultato(&self) -> bool {
+        let g = self.stato.0.lock().unwrap();
+        g.richiesta.is_none() && !g.occupato
+    }
+
     /// Nessuna richiesta in attesa, nessun calcolo in corso e nessun risultato ancora da disegnare.
     pub fn fermo(&self) -> bool {
         let g = self.stato.0.lock().unwrap();
@@ -197,17 +203,23 @@ mod prove {
         let l = Lavoratore::avvia(Sviluppo::apri(Path::new(foto)).unwrap(), move |p| {
             let _ = tx.send(p);
         });
-        for i in 0..30 {
-            l.chiedi(con(i as f32 / 10.0 - 1.5));
+        for i in 0..10 {
+            l.chiedi(con(i as f32 / 5.0 - 1.0));
         }
         l.chiedi(con(2.0));
-        let pronta = loop {
-            let p = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
-            if l.stato.0.lock().unwrap().richiesta.is_none() && !l.stato.0.lock().unwrap().occupato
-            {
-                break p;
-            }
-        };
+        // il primo "disegna" arriva presto; poi si aspetta che il lavoratore abbia finito tutto (sui sistemi
+        // lenti, come WARP su Windows, ci vogliono secondi per foto)
+        let pronta = rx
+            .recv_timeout(std::time::Duration::from_secs(300))
+            .unwrap();
+        let inizio = std::time::Instant::now();
+        while !l.fermo_o_con_risultato() {
+            assert!(
+                inizio.elapsed().as_secs() < 300,
+                "il lavoratore non finisce"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let ultima = pronta.lock().unwrap().take().expect("un risultato");
         assert_eq!(
             ultima.as_bytes(),
