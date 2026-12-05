@@ -1,17 +1,19 @@
 //! La foto vera dietro i cursori: apre un file, tiene un'anteprima in Rec. 2020 lineare e a ogni modifica
-//! la sviluppa sulla GPU e la restituisce come immagine per la finestra.
-//! shortcut: lo sviluppo gira sul thread della finestra e la foto torna come immagine a 8 bit (sRGB, senza la
-//! correzione Display P3 di R23), non come texture wgpu senza copie; l'anteprima è piccola, quindi basta per ora.
+//! la sviluppa sulla GPU. Lo sviluppo gira su un thread suo (`Lavoratore`): la finestra non aspetta e, se i
+//! movimenti arrivano più in fretta del calcolo, conta l'ultimo (T1, 60 fotogrammi al secondo).
+//! shortcut: la foto torna come immagine a 8 bit (sRGB, senza la correzione Display P3 di R23), non come
+//! texture wgpu senza copie; l'anteprima è piccola, quindi basta per ora.
 
 use crate::{Parametro, VecModel};
 use dodgeburn_motore::immagine::{self, Immagine, Spazio};
 use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::toni::{Analisi, analizza};
 use dodgeburn_motore::{Errore, Motore, software_da_ambiente};
-use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
+use slint::{Rgb8Pixel, SharedPixelBuffer};
 use std::cell::OnceCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Lato lungo dell'anteprima, in pixel.
 const LATO_ANTEPRIMA: u32 = 1600;
@@ -35,8 +37,8 @@ impl Sviluppo {
         })
     }
 
-    /// La foto con le regolazioni date, pronta per la finestra.
-    pub fn immagine(&self, r: &Regolazioni) -> Result<Image, Errore> {
+    /// La foto con le regolazioni date, a 8 bit per la finestra.
+    pub fn pixel(&self, r: &Regolazioni) -> Result<SharedPixelBuffer<Rgb8Pixel>, Errore> {
         let (l, a) = (self.base.larghezza, self.base.altezza);
         // la misura si prende una volta sull'anteprima com'è, non a ogni movimento dei cursori
         let analisi = r.serve_l_analisi().then(|| {
@@ -50,12 +52,87 @@ impl Sviluppo {
             rgb,
             avviso: None,
         };
-        let pixel = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
+        Ok(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
             &sviluppata.in_8bit(Spazio::Srgb),
             l,
             a,
-        );
-        Ok(Image::from_rgb8(pixel))
+        ))
+    }
+}
+
+/// Il risultato più recente, in attesa di essere disegnato.
+pub type Pronta = Arc<Mutex<Option<SharedPixelBuffer<Rgb8Pixel>>>>;
+
+#[derive(Default)]
+struct Stato {
+    richiesta: Option<Regolazioni>,
+    occupato: bool,
+    fine: bool,
+}
+
+/// Lo sviluppo su un thread suo: `chiedi` non aspetta; se arrivano più richieste prima che il calcolo finisca,
+/// resta solo l'ultima, e se la finestra non ha ancora disegnato il risultato precedente lo sostituisce.
+pub struct Lavoratore {
+    stato: Arc<(Mutex<Stato>, Condvar)>,
+    pronta: Pronta,
+}
+
+impl Lavoratore {
+    /// `disegna` si chiama (sul thread dello sviluppo) quando c'è un risultato nuovo da portare in finestra;
+    /// chi lo riceve prende il buffer da `Pronta` con `prendi`.
+    pub fn avvia(sviluppo: Sviluppo, disegna: impl Fn(Pronta) + Send + 'static) -> Self {
+        let stato = Arc::new((Mutex::new(Stato::default()), Condvar::new()));
+        let pronta = Arc::new(Mutex::new(None));
+        let (st, pr) = (stato.clone(), pronta.clone());
+        std::thread::spawn(move || {
+            loop {
+                let r = {
+                    let (m, cv) = &*st;
+                    let mut g = m.lock().unwrap();
+                    loop {
+                        if g.fine {
+                            return;
+                        }
+                        if let Some(r) = g.richiesta.take() {
+                            g.occupato = true;
+                            break r;
+                        }
+                        g = cv.wait(g).unwrap();
+                    }
+                };
+                match sviluppo.pixel(&r) {
+                    Ok(buf) => {
+                        // si manda alla finestra un solo "disegna" alla volta: il resto sostituisce il buffer
+                        let nuovo = pr.lock().unwrap().replace(buf).is_none();
+                        if nuovo {
+                            disegna(pr.clone());
+                        }
+                    }
+                    Err(e) => eprintln!("errore: {e}"),
+                }
+                st.0.lock().unwrap().occupato = false;
+            }
+        });
+        Self { stato, pronta }
+    }
+
+    pub fn chiedi(&self, r: Regolazioni) {
+        let (m, cv) = &*self.stato;
+        m.lock().unwrap().richiesta = Some(r);
+        cv.notify_one();
+    }
+
+    /// Nessuna richiesta in attesa, nessun calcolo in corso e nessun risultato ancora da disegnare.
+    pub fn fermo(&self) -> bool {
+        let g = self.stato.0.lock().unwrap();
+        g.richiesta.is_none() && !g.occupato && self.pronta.lock().unwrap().is_none()
+    }
+}
+
+impl Drop for Lavoratore {
+    fn drop(&mut self) {
+        self.stato.0.lock().unwrap().fine = true;
+        self.stato.1.notify_one();
     }
 }
 
@@ -106,5 +183,37 @@ mod prove {
         assert!((temperatura_relativa(10000.0) - 100.0).abs() < 1e-3);
         assert!((temperatura_relativa(2000.0) + 100.0).abs() < 1e-3);
         assert!(temperatura_relativa(6000.0) > 0.0 && temperatura_relativa(4500.0) < 0.0);
+    }
+
+    #[test]
+    fn il_lavoratore_salta_le_richieste_vecchie_e_disegna_l_ultima() {
+        let foto = concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg");
+        let con = |esposizione: f32| Regolazioni {
+            esposizione,
+            ..Regolazioni::default()
+        };
+        let attesa = Sviluppo::apri(Path::new(foto)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let l = Lavoratore::avvia(Sviluppo::apri(Path::new(foto)).unwrap(), move |p| {
+            let _ = tx.send(p);
+        });
+        for i in 0..30 {
+            l.chiedi(con(i as f32 / 10.0 - 1.5));
+        }
+        l.chiedi(con(2.0));
+        let pronta = loop {
+            let p = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+            if l.stato.0.lock().unwrap().richiesta.is_none() && !l.stato.0.lock().unwrap().occupato
+            {
+                break p;
+            }
+        };
+        let ultima = pronta.lock().unwrap().take().expect("un risultato");
+        assert_eq!(
+            ultima.as_bytes(),
+            attesa.pixel(&con(2.0)).unwrap().as_bytes(),
+            "l'ultima richiesta deve vincere"
+        );
+        assert!(l.fermo());
     }
 }
