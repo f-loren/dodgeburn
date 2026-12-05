@@ -156,6 +156,31 @@ pub fn temperatura_relativa(kelvin: f32) -> f32 {
     verso * (k / centro).ln() / (estremo / centro).ln()
 }
 
+/// Il contrario di `temperatura_relativa`: da uno scarto relativo ai kelvin del cursore.
+pub fn kelvin_da_relativa(relativa: f32) -> f32 {
+    let (centro, minimo, massimo) = (5350.0_f32, 2000.0_f32, 10000.0_f32);
+    let estremo = if relativa >= 0.0 { massimo } else { minimo };
+    let k = centro * (relativa.abs().min(100.0) / 100.0 * (estremo / centro).ln()).exp();
+    k.clamp(minimo, massimo)
+}
+
+/// Il valore del cursore `etichetta` che dà le regolazioni `r` (il contrario di `regolazioni`).
+pub fn valore_cursore(r: &Regolazioni, etichetta: &str) -> f32 {
+    match etichetta {
+        "Temperatura" => kelvin_da_relativa(r.temperatura),
+        "Tinta" => r.tinta,
+        "Esposizione" => r.esposizione,
+        "Contrasto" => r.contrasto,
+        "Alte luci" => r.alte_luci,
+        "Ombre" => r.ombre,
+        "Luminosità" => r.luminosita,
+        "Punto nero" => r.punto_nero,
+        "Saturazione" => r.saturazione,
+        "Vividezza" => r.vividezza,
+        altro => panic!("cursore senza regolazione: {altro}"),
+    }
+}
+
 /// I valori dei cursori come regolazioni, cercandoli per nome.
 pub fn regolazioni(blocchi: &[Rc<VecModel<Parametro>>]) -> Regolazioni {
     use slint::Model;
@@ -189,6 +214,14 @@ mod prove {
         assert!((temperatura_relativa(10000.0) - 100.0).abs() < 1e-3);
         assert!((temperatura_relativa(2000.0) + 100.0).abs() < 1e-3);
         assert!(temperatura_relativa(6000.0) > 0.0 && temperatura_relativa(4500.0) < 0.0);
+    }
+
+    #[test]
+    fn i_kelvin_vanno_e_tornano() {
+        for k in [2000.0, 3200.0, 5350.0, 6500.0, 10000.0] {
+            let torna = kelvin_da_relativa(temperatura_relativa(k));
+            assert!((torna - k).abs() < 0.5, "{k} → {torna}");
+        }
     }
 
     #[test]

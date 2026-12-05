@@ -195,7 +195,7 @@ impl<W: Seek> Seek for Annullabile<'_, W> {
 }
 
 /// Stessa cartella della destinazione, nome nascosto: `rename` resta nello stesso volume.
-fn nome_temporaneo(dest: &Path) -> PathBuf {
+pub(crate) fn nome_temporaneo(dest: &Path) -> PathBuf {
     let nome = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
