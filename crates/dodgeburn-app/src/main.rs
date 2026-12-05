@@ -9,13 +9,26 @@ mod sviluppo;
 
 use slint::{ComponentHandle, Model, VecModel};
 use std::rc::Rc;
-use sviluppo::Sviluppo;
+use sviluppo::{Lavoratore, Sviluppo};
 
 slint::include_modules!();
 
+type Modelli = Rc<[Rc<VecModel<Parametro>>; 3]>;
+
+/// Il lavoratore che porta ogni foto sviluppata nella finestra (sul thread della finestra).
+fn avvia_lavoratore(s: Sviluppo, finestra: slint::Weak<Finestra>) -> Lavoratore {
+    Lavoratore::avvia(s, move |pronta| {
+        let _ = finestra.upgrade_in_event_loop(move |ui| {
+            if let Some(b) = pronta.lock().unwrap().take() {
+                ui.set_foto(slint::Image::from_rgb8(b));
+            }
+        });
+    })
+}
+
 /// Riempie la finestra con i dati d'esempio e collega i cursori. Con `sviluppo` i cursori partono dai valori di
 /// partenza e muovono la foto vera.
-fn collega(ui: &Finestra, sviluppo: Option<Rc<Sviluppo>>) -> Rc<[Rc<VecModel<Parametro>>; 3]> {
+fn collega(ui: &Finestra, sviluppo: Option<Sviluppo>) -> (Modelli, Option<Rc<Lavoratore>>) {
     ui.set_foto(dati::foto());
     ui.set_livelli(Rc::new(VecModel::from(dati::livelli())).into());
     ui.set_striscia(Rc::new(VecModel::from(dati::striscia())).into());
@@ -29,11 +42,12 @@ fn collega(ui: &Finestra, sviluppo: Option<Rc<Sviluppo>>) -> Rc<[Rc<VecModel<Par
             .map(|b| b.iter().map(|(_, f)| *f).collect())
             .collect(),
     );
-    let modelli: Rc<[Rc<VecModel<Parametro>>; 3]> = Rc::new([b0, b1, b2].map(|b| {
+    let con_foto = sviluppo.is_some();
+    let modelli: Modelli = Rc::new([b0, b1, b2].map(|b| {
         Rc::new(VecModel::from(
             b.into_iter()
                 .map(|(mut p, f)| {
-                    if sviluppo.is_some() {
+                    if con_foto {
                         p.valore = p.predefinito;
                         p.testo = p.testo(&f);
                     }
@@ -45,15 +59,12 @@ fn collega(ui: &Finestra, sviluppo: Option<Rc<Sviluppo>>) -> Rc<[Rc<VecModel<Par
     ui.set_bianco(modelli[0].clone().into());
     ui.set_luce(modelli[1].clone().into());
     ui.set_colore(modelli[2].clone().into());
-    let finestra = ui.as_weak();
+    let lavoratore = sviluppo.map(|s| Rc::new(avvia_lavoratore(s, ui.as_weak())));
     let mostra = {
-        let (sviluppo, modelli) = (sviluppo.clone(), modelli.clone());
+        let (lavoratore, modelli) = (lavoratore.clone(), modelli.clone());
         move || {
-            if let (Some(s), Some(ui)) = (&sviluppo, finestra.upgrade()) {
-                match s.immagine(&sviluppo::regolazioni(&*modelli)) {
-                    Ok(img) => ui.set_foto(img),
-                    Err(e) => eprintln!("errore: {e}"),
-                }
+            if let Some(l) = &lavoratore {
+                l.chiedi(sviluppo::regolazioni(&*modelli));
             }
         }
     };
@@ -68,7 +79,7 @@ fn collega(ui: &Finestra, sviluppo: Option<Rc<Sviluppo>>) -> Rc<[Rc<VecModel<Par
         modelli[blocco].set_row_data(i, p);
         mostra();
     });
-    modelli
+    (modelli, lavoratore)
 }
 
 /// Muove il cursore `nome` a `valore` come farebbe chi lo trascina (per le catture automatiche).
@@ -106,14 +117,12 @@ fn main() {
         }
     }
     let sviluppo = foto.map(|f| {
-        Rc::new(
-            Sviluppo::apri(std::path::Path::new(&f)).unwrap_or_else(|e| {
-                eprintln!("errore: {f}: {e}");
-                std::process::exit(1)
-            }),
-        )
+        Sviluppo::apri(std::path::Path::new(&f)).unwrap_or_else(|e| {
+            eprintln!("errore: {f}: {e}");
+            std::process::exit(1)
+        })
     });
-    let modelli = collega(&ui, sviluppo);
+    let (modelli, lavoratore) = collega(&ui, sviluppo);
     for v in valori.iter().filter(|v| !v.is_empty()) {
         let (nome, numero) = v.split_once('=').expect("--imposta vuole Nome=valore");
         imposta(
@@ -126,24 +135,37 @@ fn main() {
                 .expect("valore non numerico"),
         );
     }
+    let timer = slint::Timer::default();
     if let Some(file) = cattura {
         // dimensione fissa: la cattura non deve dipendere dallo schermo della macchina
         ui.window()
             .set_size(slint::LogicalSize::new(misura.0, misura.1));
         let u = ui.as_weak();
-        slint::Timer::single_shot(std::time::Duration::from_secs(1), move || {
-            let img = u.upgrade().unwrap().window().take_snapshot().unwrap();
-            let f = std::fs::File::create(&file).unwrap();
-            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), img.width(), img.height());
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            enc.write_header()
-                .unwrap()
-                .write_image_data(img.as_bytes())
-                .unwrap();
-            slint::quit_event_loop().unwrap();
-        });
+        let inizio = std::time::Instant::now();
+        // dopo almeno un secondo e quando la foto sviluppata è arrivata in finestra
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(100),
+            move || {
+                let fermo = lavoratore.as_ref().is_none_or(|l| l.fermo());
+                if inizio.elapsed() < std::time::Duration::from_secs(1) || !fermo {
+                    return;
+                }
+                let img = u.upgrade().unwrap().window().take_snapshot().unwrap();
+                let f = std::fs::File::create(&file).unwrap();
+                let mut enc =
+                    png::Encoder::new(std::io::BufWriter::new(f), img.width(), img.height());
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.write_header()
+                    .unwrap()
+                    .write_image_data(img.as_bytes())
+                    .unwrap();
+                slint::quit_event_loop().unwrap();
+            },
+        );
     }
+    // `lavoratore` vive nella chiusura della cattura; senza cattura lo tiene la finestra (callback)
     ui.run().unwrap();
 }
 
@@ -156,7 +178,7 @@ mod prove {
     fn nuova() -> Finestra {
         init_no_event_loop();
         let ui = Finestra::new().unwrap();
-        collega(&ui, None);
+        let _ = collega(&ui, None);
         ui.show().unwrap(); // i cursori nei cicli esistono solo dopo il primo layout
         ui
     }
