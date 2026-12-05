@@ -175,6 +175,7 @@ export component Finestra inherits Window {
     in-out property <bool> alterna: false;
     out property <length> scorrimento-regolazioni: fl.content-y;
     out property <length> corsa-regolazioni: fl.content-height - fl.height;
+    callback apri-foto(/* indice nella striscia */ int);
     callback modifica(/* blocco */ int, /* indice */ int, /* valore */ float);
 
     // Adattamento alla finestra (scelta di Lorenzo: pannelli di misura piena che si nascondono a scatti):
@@ -421,12 +422,13 @@ export component Finestra inherits Window {
             padding-right: 12px;
             spacing: 10px;
             alignment: start;
-            for f in root.striscia: Rectangle {
+            for f[i] in root.striscia: Rectangle {
                 width: Tema.miniatura-w;
                 accessible-role: list-item;
                 accessible-label: f.nome + (f.modificata ? ", modificata" : "");
                 accessible-item-selectable: true;
                 accessible-item-selected: f.selezionata;
+                accessible-action-default => { root.apri-foto(i); }
                 Rectangle {
                     y: (parent.height - self.height) / 2;
                     height: Tema.miniatura-h;
@@ -449,6 +451,7 @@ export component Finestra inherits Window {
                     border-width: 3px;
                     border-color: Tema.accento-linea;
                 }
+                TouchArea { clicked => { root.apri-foto(i); } }
             }
         }
         Rectangle {

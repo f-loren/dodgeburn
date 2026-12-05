@@ -92,6 +92,26 @@ fn rec2020_lineare() -> ColorProfile {
     p
 }
 
+/// Miniatura sRGB a 8 bit che sta in `larghezza` × `altezza` (con l'orientamento EXIF), per la striscia.
+/// shortcut: i colori restano quelli del file (senza profilo né gestione del colore): per una miniatura basta.
+pub fn miniatura(
+    percorso: &Path,
+    larghezza: u32,
+    altezza: u32,
+) -> Result<(u32, u32, Vec<u8>), Errore> {
+    let mut dec = ImageReader::open(percorso)
+        .map_err(errore)?
+        .with_guessed_format()
+        .map_err(errore)?
+        .into_decoder()
+        .map_err(errore)?;
+    let orientamento = dec.orientation().map_err(errore)?;
+    let mut img = DynamicImage::from_decoder(dec).map_err(errore)?;
+    img.apply_orientation(orientamento);
+    let rgb = img.thumbnail(larghezza, altezza).to_rgb8();
+    Ok((rgb.width(), rgb.height(), rgb.into_raw()))
+}
+
 /// Apre un JPEG, PNG o TIFF in sola lettura, applica l'orientamento EXIF e porta i colori in Rec. 2020 lineare.
 pub fn apri(percorso: &Path) -> Result<Immagine, Errore> {
     let mut dec = ImageReader::open(percorso)

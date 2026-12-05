@@ -19,19 +19,24 @@ use std::sync::{Arc, Condvar, Mutex};
 const LATO_ANTEPRIMA: u32 = 1600;
 
 pub struct Sviluppo {
-    motore: Motore,
+    motore: Arc<Motore>,
     base: Immagine,
     analisi: OnceCell<Analisi>,
 }
 
 impl Sviluppo {
-    pub fn apri(percorso: &Path) -> Result<Self, Errore> {
+    /// Il motore sulla GPU: si crea una volta e serve a tutte le foto della cartella.
+    pub fn motore() -> Result<Arc<Motore>, Errore> {
+        Ok(Arc::new(Motore::nuovo(software_da_ambiente())?))
+    }
+
+    pub fn apri(percorso: &Path, motore: Arc<Motore>) -> Result<Self, Errore> {
         let originale = immagine::apri(percorso)?;
         if let Some(a) = &originale.avviso {
             eprintln!("avviso: {a}");
         }
         Ok(Self {
-            motore: Motore::nuovo(software_da_ambiente())?,
+            motore,
             base: originale.ridotta(LATO_ANTEPRIMA),
             analisi: OnceCell::new(),
         })
@@ -231,9 +236,10 @@ mod prove {
             esposizione,
             ..Regolazioni::default()
         };
-        let attesa = Sviluppo::apri(Path::new(foto)).unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let attesa = Sviluppo::apri(Path::new(foto), motore.clone()).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let l = Lavoratore::avvia(Sviluppo::apri(Path::new(foto)).unwrap(), move |p| {
+        let l = Lavoratore::avvia(Sviluppo::apri(Path::new(foto), motore).unwrap(), move |p| {
             let _ = tx.send(p);
         });
         for i in 0..10 {
