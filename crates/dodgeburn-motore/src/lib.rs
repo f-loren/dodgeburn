@@ -7,6 +7,7 @@ pub mod colore;
 pub mod gpu;
 pub mod immagine;
 pub mod regolazioni;
+pub mod sidecar;
 pub mod toni;
 
 #[derive(Debug)]

@@ -188,7 +188,10 @@ export component Finestra inherits Window {
     private property <length> sinistra: root.livelli-visibili ? root.l-livelli + 2 * Tema.distanza : Tema.distanza;
     private property <length> destra: root.regolazioni-visibili ? root.l-regolazioni + 2 * Tema.distanza : Tema.distanza;
     private property <length> l-barra: root.width - root.sinistra - root.destra;
-    private property <bool> barra-stretta: root.l-barra < 640px;
+    // Barra media: via «Mostra originale», zoom e giunti. Stretta: anche i nomi degli strumenti. Il nome del
+    // file e lo stato del salvataggio restano sempre (l'avviso «Modifiche non salvate» è fisso, SPEC §3.7).
+    private property <bool> barra-media: root.l-barra < 780px;
+    private property <bool> barra-stretta: root.l-barra < 600px;
 
     private property <image> i-occhio: @image-url("../assets/icone/eye.svg");
     private property <image> i-lucchetto: @image-url("../assets/icone/lock.svg");
@@ -297,15 +300,16 @@ export component Finestra inherits Window {
             padding-left: Tema.margine;
             padding-right: 8px;
             spacing: 6px;
-            if !root.barra-stretta: VerticalLayout {
+            VerticalLayout {
                 preferred-width: 190px;
-                min-width: 96px;
+                min-width: 124px;
                 alignment: center;
                 Text { text: root.nome-file; font-weight: Tema.peso-titolo; color: Tema.testo; overflow: elide; }
                 Text { text: root.stato-salvataggio; font-size: Tema.corpo-s; color: Tema.testo-2; overflow: elide; }
             }
             Rectangle { }
             Segmenti {
+                solo-icone: root.barra-stretta;
                 y: (parent.height - self.height) / 2;
                 voci: [
                     { testo: "Regola", icona: root.i-regola },
@@ -317,9 +321,9 @@ export component Finestra inherits Window {
             Rectangle { }
             PulsanteIcona { icona: @image-url("../assets/icone/undo-2.svg"); nome: "Annulla"; y: (parent.height - self.height) / 2; }
             PulsanteIcona { icona: @image-url("../assets/icone/redo-2.svg"); nome: "Ripeti"; y: (parent.height - self.height) / 2; }
-            if !root.barra-stretta: Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
-            if root.l-barra >= 520px: PulsanteIcona { icona: @image-url("../assets/icone/columns-2.svg"); nome: "Mostra originale"; y: (parent.height - self.height) / 2; }
-            if !root.barra-stretta: Rectangle {
+            if !root.barra-media: Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
+            if !root.barra-media: PulsanteIcona { icona: @image-url("../assets/icone/columns-2.svg"); nome: "Mostra originale"; y: (parent.height - self.height) / 2; }
+            if !root.barra-media: Rectangle {
                 width: 74px;
                 accessible-role: button;
                 accessible-label: "Zoom " + root.zoom;
@@ -331,7 +335,7 @@ export component Finestra inherits Window {
                     Icona { icona: root.i-freccia; width: 14px; height: 14px; y: (parent.height - self.height) / 2; }
                 }
             }
-            Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
+            if !root.barra-media: Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
             Pulsante { testo: "Esporta…"; stile: 1; y: (parent.height - self.height) / 2; }
         }
     }

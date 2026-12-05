@@ -2,6 +2,7 @@
 
 use dodgeburn_motore::immagine::{self, Formato, Spazio, Uscita};
 use dodgeburn_motore::regolazioni::Regolazioni;
+use dodgeburn_motore::sidecar;
 use dodgeburn_motore::{Errore, Motore, software_da_ambiente};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -32,6 +33,20 @@ fn esegui() -> Result<(), Errore> {
                 .map_err(|e| Errore(e.to_string()))
         }
         ["esporta", sorgente, dest, opzioni @ ..] => esporta(sorgente, dest, opzioni),
+        ["ricetta", "mostra", foto] => {
+            println!("{:?}", sidecar::apri(Path::new(foto))?);
+            Ok(())
+        }
+        // per le prove di F3: salva in ciclo finché non lo si ferma o finiscono le volte
+        ["ricetta", "scrivi", foto, volte] => {
+            let volte: u32 = volte.parse().map_err(|_| Errore("volte non valido".into()))?;
+            for i in 0..volte {
+                let mut r = sidecar::Ricetta::default();
+                r.regolazioni.esposizione = i as f32 / 1000.0;
+                sidecar::salva(Path::new(foto), &r)?;
+            }
+            Ok(())
+        }
         _ => Err(Errore("uso: dodgeburn info | prova <file.png> | esporta <sorgente> <destinazione> [--p3] [--16] [--lato N] [--qualita N] [--sovrascrivi] [--esposizione N --contrasto N --alte-luci N --ombre N --punto-nero N --luminosita N --temperatura N --tinta N --saturazione N --vividezza N]  (DODGEBURN_SOFTWARE=1 per la GPU software)".into())),
     }
 }

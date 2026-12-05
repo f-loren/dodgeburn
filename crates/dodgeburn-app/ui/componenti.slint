@@ -172,6 +172,8 @@ export component PulsanteIcona inherits Rectangle {
 export component Segmenti inherits Rectangle {
     in property <[Voce]> voci;
     in-out property <int> scelta;
+    /// senza i nomi, per le barre strette (restano nel nome accessibile)
+    in property <bool> solo-icone: false;
     callback scelto(int);
     height: Tema.riga + 4px;
     border-radius: Tema.r-controllo + 2px;
@@ -191,12 +193,12 @@ export component Segmenti inherits Rectangle {
             accessible-checked: root.scelta == i;
             accessible-action-default => { root.scelto(i); }
             HorizontalLayout {
-                padding-left: 9px;
-                padding-right: 11px;
+                padding-left: root.solo-icone ? 10px : 9px;
+                padding-right: root.solo-icone ? 10px : 11px;
                 spacing: 6px;
                 alignment: center;
                 Icona { colore: root.scelta == i ? Tema.testo : Tema.testo-2; icona: v.icona; y: (parent.height - self.height) / 2; }
-                Text {
+                if !root.solo-icone: Text {
                     text: v.testo;
                     color: root.scelta == i ? Tema.testo : Tema.testo-2;
                     font-size: Tema.corpo;
