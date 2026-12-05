@@ -1119,6 +1119,8 @@ dependencies = [
 name = "dodgeburn-motore"
 version = "0.0.0"
 dependencies = [
+ "image",
+ "moxcms",
  "pollster",
  "wgpu",
 ]
