@@ -1,34 +1,34 @@
 //! Finestra di Dodgeburn. Schermata 01 (Regola).
-//! `dodgeburn-app [foto.jpg|png|tif] [--imposta Nome=valore,...] [--cattura file.png]`: con una foto, i cursori
-//! partono dalla ricetta nel file XMP accanto (o dai valori di partenza) e la foto si sviluppa sulla GPU a ogni
-//! modifica, che si salva nell'XMP due secondi dopo; senza, la schermata resta
-//! quella d'esempio. `--cattura` salva la finestra dopo un secondo ed esce (prove automatiche).
+//! `dodgeburn-app [cartella|foto] [--imposta Nome=valore,...] [--cattura file.png]`: con una cartella (o una
+//! foto, che apre la sua cartella) la striscia mostra le foto e si può passare dall'una all'altra; i cursori
+//! partono dalla ricetta nel file XMP accanto (o dai valori di partenza), la foto si sviluppa sulla GPU a ogni
+//! modifica e la ricetta si salva nell'XMP due secondi dopo. Senza argomenti la schermata resta quella
+//! d'esempio. `--cattura` salva la finestra quando la foto è arrivata ed esce (prove automatiche).
 
+mod cartella;
 mod dati;
 mod formato;
 mod sviluppo;
 
+use cartella::Elenco;
+use dodgeburn_motore::Motore;
+use dodgeburn_motore::immagine;
 use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::sidecar::{self, Esito, Ricetta};
 use slint::{ComponentHandle, Model, VecModel};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use sviluppo::{Lavoratore, Sviluppo};
 
 slint::include_modules!();
 
 type Modelli = Rc<[Rc<VecModel<Parametro>>; 3]>;
 
-/// Il lavoratore che porta ogni foto sviluppata nella finestra (sul thread della finestra).
-fn avvia_lavoratore(s: Sviluppo, finestra: slint::Weak<Finestra>) -> Lavoratore {
-    Lavoratore::avvia(s, move |pronta| {
-        let _ = finestra.upgrade_in_event_loop(move |ui| {
-            if let Some(b) = pronta.lock().unwrap().take() {
-                ui.set_foto(slint::Image::from_rgb8(b));
-            }
-        });
-    })
-}
+/// Quanto aspettare dopo l'ultima modifica prima di scrivere la ricetta (SPEC §3.7).
+const ATTESA_SALVATAGGIO: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Una foto aperta: lo sviluppo, dove sta e da quale ricetta si parte.
 struct Apertura {
@@ -39,124 +39,15 @@ struct Apertura {
     salva: bool,
 }
 
-/// Quanto aspettare dopo l'ultima modifica prima di scrivere la ricetta (SPEC §3.7).
-const ATTESA_SALVATAGGIO: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Riempie la finestra con i dati d'esempio e collega i cursori. Con `apertura` i cursori partono dalla
-/// ricetta della foto e muovono la foto vera; ogni modifica si salva nel file XMP accanto dopo due secondi.
-fn collega(ui: &Finestra, apertura: Option<Apertura>) -> (Modelli, Option<Rc<Lavoratore>>) {
-    ui.set_foto(dati::foto());
-    ui.set_livelli(Rc::new(VecModel::from(dati::livelli())).into());
-    ui.set_striscia(Rc::new(VecModel::from(dati::striscia())).into());
-    ui.set_opacita(dati::opacita());
-
-    // I formati dei cursori restano qui; il modello della finestra tiene solo i valori.
-    let [b0, b1, b2] = dati::blocchi();
-    let formati: Rc<Vec<Vec<dati::Formato>>> = Rc::new(
-        [&b0, &b1, &b2]
-            .iter()
-            .map(|b| b.iter().map(|(_, f)| *f).collect())
-            .collect(),
-    );
-    let (sviluppo, percorso, iniziale, salva) = match apertura {
-        Some(a) => (Some(a.sviluppo), Some(a.percorso), a.iniziale, a.salva),
-        None => (None, None, Regolazioni::default(), false),
-    };
-    let con_foto = sviluppo.is_some();
-    let modelli: Modelli = Rc::new([b0, b1, b2].map(|b| {
-        Rc::new(VecModel::from(
-            b.into_iter()
-                .map(|(mut p, f)| {
-                    if con_foto {
-                        p.valore = sviluppo::valore_cursore(&iniziale, &p.etichetta)
-                            .clamp(p.minimo, p.massimo);
-                        p.testo = p.testo(&f);
-                    }
-                    p
-                })
-                .collect::<Vec<_>>(),
-        ))
-    }));
-    ui.set_bianco(modelli[0].clone().into());
-    ui.set_luce(modelli[1].clone().into());
-    ui.set_colore(modelli[2].clone().into());
-    let lavoratore = sviluppo.map(|s| Rc::new(avvia_lavoratore(s, ui.as_weak())));
-    let mostra = {
-        let (lavoratore, modelli) = (lavoratore.clone(), modelli.clone());
-        move || {
-            if let Some(l) = &lavoratore {
-                l.chiedi(sviluppo::regolazioni(&*modelli));
-            }
-        }
-    };
-    mostra();
-    let dentro = modelli.clone();
-    let finestra = ui.as_weak();
-    let timer = slint::Timer::default();
-    ui.on_modifica(move |blocco, i, v| {
-        let modelli = &dentro;
-        let (blocco, i) = (blocco as usize, i as usize);
-        let mut p = modelli[blocco].row_data(i).unwrap();
-        p.valore = v.clamp(p.minimo, p.massimo);
-        p.testo = p.testo(&formati[blocco][i]);
-        modelli[blocco].set_row_data(i, p);
-        mostra();
-        if let (true, Some(percorso)) = (salva, &percorso) {
-            if let Some(ui) = finestra.upgrade() {
-                ui.set_stato_salvataggio("Modifiche non salvate".into());
-            }
-            // riparte a ogni modifica: si salva due secondi dopo l'ultima, in secondo piano
-            let (percorso, modelli, finestra) =
-                (percorso.clone(), dentro.clone(), finestra.clone());
-            timer.start(
-                slint::TimerMode::SingleShot,
-                ATTESA_SALVATAGGIO,
-                move || {
-                    let ricetta = Ricetta {
-                        regolazioni: sviluppo::regolazioni(&*modelli),
-                    };
-                    let (percorso, finestra) = (percorso.clone(), finestra.clone());
-                    std::thread::spawn(move || {
-                        let esito = sidecar::salva(&percorso, &ricetta);
-                        if let Err(e) = &esito {
-                            eprintln!("errore: ricetta non salvata: {e}");
-                        }
-                        let _ = finestra.upgrade_in_event_loop(move |ui| {
-                            ui.set_stato_salvataggio(
-                                if esito.is_ok() {
-                                    "Modifiche salvate"
-                                } else {
-                                    "Modifiche non salvate"
-                                }
-                                .into(),
-                            );
-                        });
-                    });
-                },
-            );
-        }
-    });
-    (modelli, lavoratore)
-}
-
-/// Muove il cursore `nome` a `valore` come farebbe chi lo trascina (per le catture automatiche).
-fn imposta(ui: &Finestra, modelli: &[Rc<VecModel<Parametro>>; 3], nome: &str, valore: f32) {
-    for (blocco, m) in modelli.iter().enumerate() {
-        if let Some(i) = m.iter().position(|p| p.etichetta == nome) {
-            return ui.invoke_modifica(blocco as i32, i as i32, valore);
-        }
-    }
-    panic!("nessun cursore si chiama {nome}");
-}
-
 /// Apre la foto e la ricetta accanto: letta, messa da parte se illeggibile, in sola lettura se di una versione
 /// più nuova. Con `puo_salvare` falso (le catture) non si scrive mai. Restituisce anche l'avviso da mostrare.
-fn apri_foto(f: &str, puo_salvare: bool) -> (Apertura, Option<&'static str>) {
-    let percorso = PathBuf::from(f);
-    let sviluppo = Sviluppo::apri(&percorso).unwrap_or_else(|e| {
-        eprintln!("errore: {f}: {e}");
-        std::process::exit(1)
-    });
+fn apri_foto(
+    percorso: PathBuf,
+    motore: Arc<Motore>,
+    puo_salvare: bool,
+) -> Result<(Apertura, Option<&'static str>), String> {
+    let sviluppo =
+        Sviluppo::apri(&percorso, motore).map_err(|e| format!("{}: {e}", percorso.display()))?;
     let (iniziale, salva, avviso) = match sidecar::apri(&percorso) {
         Ok(Esito::Nuovo) => (Regolazioni::default(), true, None),
         Ok(Esito::Letta(r)) => (r.regolazioni, true, None),
@@ -187,12 +78,341 @@ fn apri_foto(f: &str, puo_salvare: bool) -> (Apertura, Option<&'static str>) {
         iniziale,
         salva: salva && puo_salvare,
     };
-    (apertura, avviso)
+    Ok((apertura, avviso))
+}
+
+/// La foto che si sta modificando.
+struct Corrente {
+    lavoratore: Option<Rc<Lavoratore>>,
+    percorso: Option<PathBuf>,
+    salva: bool,
+    /// indice nella striscia
+    indice: usize,
+}
+
+/// La finestra e quello che c'è dietro: cursori, foto corrente, cartella.
+struct Sessione {
+    ui: slint::Weak<Finestra>,
+    modelli: Modelli,
+    formati: Vec<Vec<dati::Formato>>,
+    corrente: RefCell<Corrente>,
+    salvataggio: slint::Timer,
+    motore: Option<Arc<Motore>>,
+    foto: Vec<PathBuf>,
+    puo_salvare: bool,
+    /// Quante caselle della striscia hanno già avuto la loro miniatura (o hanno rinunciato).
+    miniature: Arc<AtomicUsize>,
+}
+
+impl Sessione {
+    /// Riempie la finestra: i dati d'esempio, oppure la cartella e la prima foto. I cursori partono dalla ricetta.
+    fn nuova(
+        ui: &Finestra,
+        aperta: Option<(Apertura, Option<&'static str>)>,
+        elenco: Option<Elenco>,
+        motore: Option<Arc<Motore>>,
+        puo_salvare: bool,
+    ) -> Rc<Self> {
+        ui.set_foto(dati::foto());
+        ui.set_livelli(Rc::new(VecModel::from(dati::livelli())).into());
+        ui.set_opacita(dati::opacita());
+        // I formati dei cursori restano qui; il modello della finestra tiene solo i valori.
+        let [b0, b1, b2] = dati::blocchi();
+        let formati = [&b0, &b1, &b2]
+            .iter()
+            .map(|b| b.iter().map(|(_, f)| *f).collect())
+            .collect();
+        let modelli: Modelli = Rc::new([b0, b1, b2].map(|b| {
+            Rc::new(VecModel::from(
+                b.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            ))
+        }));
+        ui.set_bianco(modelli[0].clone().into());
+        ui.set_luce(modelli[1].clone().into());
+        ui.set_colore(modelli[2].clone().into());
+
+        let (foto, indice) = match &elenco {
+            Some(e) => (e.foto.clone(), e.corrente),
+            None => (Vec::new(), 0),
+        };
+        let miniature = Arc::new(AtomicUsize::new(0));
+        match &elenco {
+            Some(e) => {
+                ui.set_striscia(Rc::new(VecModel::from(striscia_vuota(e))).into());
+                ui.set_cartella(
+                    e.cartella
+                        .file_name()
+                        .map_or_else(
+                            || e.cartella.display().to_string(),
+                            |n| n.to_string_lossy().into_owned(),
+                        )
+                        .into(),
+                );
+                ui.set_cartella_dettaglio(format!("{} foto", e.foto.len()).into());
+                // niente dati d'esempio finché non si leggono gli EXIF
+                ui.set_iso(Default::default());
+                ui.set_focale(Default::default());
+                ui.set_diaframma(Default::default());
+                ui.set_tempo(Default::default());
+                carica_miniature(ui.as_weak(), e.foto.clone(), miniature.clone());
+            }
+            None => ui.set_striscia(Rc::new(VecModel::from(dati::striscia())).into()),
+        }
+        let s = Rc::new(Self {
+            ui: ui.as_weak(),
+            modelli,
+            formati,
+            corrente: RefCell::new(Corrente {
+                lavoratore: None,
+                percorso: None,
+                salva: false,
+                indice,
+            }),
+            salvataggio: slint::Timer::default(),
+            motore,
+            foto,
+            puo_salvare,
+            miniature,
+        });
+        let dentro = s.clone();
+        ui.on_modifica(move |blocco, i, v| dentro.modifica(blocco as usize, i as usize, v));
+        let dentro = s.clone();
+        ui.on_apri_foto(move |i| dentro.apri_indice(i as usize));
+        if let Some((a, avviso)) = aperta {
+            s.installa(a, avviso);
+        }
+        s
+    }
+
+    /// Mette la foto aperta al posto della precedente: cursori dalla sua ricetta, nuovo sviluppo.
+    fn installa(self: &Rc<Self>, a: Apertura, avviso: Option<&'static str>) {
+        for m in self.modelli.iter() {
+            for i in 0..m.row_count() {
+                let mut p = m.row_data(i).unwrap();
+                p.valore =
+                    sviluppo::valore_cursore(&a.iniziale, &p.etichetta).clamp(p.minimo, p.massimo);
+                m.set_row_data(i, p);
+            }
+        }
+        for (blocco, m) in self.modelli.iter().enumerate() {
+            for i in 0..m.row_count() {
+                let mut p = m.row_data(i).unwrap();
+                p.testo = p.testo(&self.formati[blocco][i]);
+                m.set_row_data(i, p);
+            }
+        }
+        let Some(ui) = self.ui.upgrade() else { return };
+        ui.set_nome_file(
+            a.percorso
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+                .into(),
+        );
+        ui.set_stato_salvataggio(avviso.unwrap_or("Modifiche salvate").into());
+        let lavoratore = Rc::new(avvia_lavoratore(a.sviluppo, ui.as_weak()));
+        {
+            let mut c = self.corrente.borrow_mut();
+            c.lavoratore = Some(lavoratore);
+            c.percorso = Some(a.percorso);
+            c.salva = a.salva;
+        }
+        self.segna_selezionata();
+        self.mostra();
+    }
+
+    /// Sulla striscia è evidenziata la foto corrente.
+    fn segna_selezionata(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let m = ui.get_striscia();
+        let corrente = self.corrente.borrow().indice;
+        for i in 0..m.row_count() {
+            let mut f = m.row_data(i).unwrap();
+            if f.selezionata != (i == corrente) {
+                f.selezionata = i == corrente;
+                m.set_row_data(i, f);
+            }
+        }
+    }
+
+    fn mostra(&self) {
+        if let Some(l) = &self.corrente.borrow().lavoratore {
+            l.chiedi(sviluppo::regolazioni(&*self.modelli));
+        }
+    }
+
+    fn fermo(&self) -> bool {
+        self.miniature.load(Ordering::Relaxed) >= self.foto.len()
+            && self
+                .corrente
+                .borrow()
+                .lavoratore
+                .as_ref()
+                .is_none_or(|l| l.fermo())
+    }
+
+    fn modifica(self: &Rc<Self>, blocco: usize, i: usize, v: f32) {
+        let mut p = self.modelli[blocco].row_data(i).unwrap();
+        p.valore = v.clamp(p.minimo, p.massimo);
+        p.testo = p.testo(&self.formati[blocco][i]);
+        self.modelli[blocco].set_row_data(i, p);
+        self.mostra();
+        let (salva, percorso) = {
+            let c = self.corrente.borrow();
+            (c.salva, c.percorso.clone())
+        };
+        if let (true, Some(percorso)) = (salva, percorso) {
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_stato_salvataggio("Modifiche non salvate".into());
+            }
+            // riparte a ogni modifica: si salva due secondi dopo l'ultima, in secondo piano
+            let dentro = self.clone();
+            self.salvataggio.start(
+                slint::TimerMode::SingleShot,
+                ATTESA_SALVATAGGIO,
+                move || {
+                    dentro.scrivi(percorso.clone(), true);
+                },
+            );
+        }
+    }
+
+    /// Scrive la ricetta di `percorso` con i valori dei cursori, in secondo piano o subito.
+    fn scrivi(&self, percorso: PathBuf, in_secondo_piano: bool) {
+        let ricetta = Ricetta {
+            regolazioni: sviluppo::regolazioni(&*self.modelli),
+        };
+        let indice = self.corrente.borrow().indice;
+        let finestra = self.ui.clone();
+        let fatto = move |esito: Result<(), dodgeburn_motore::Errore>| {
+            if let Err(e) = &esito {
+                eprintln!("errore: ricetta non salvata: {e}");
+            }
+            let _ = finestra.upgrade_in_event_loop(move |ui| {
+                ui.set_stato_salvataggio(
+                    if esito.is_ok() {
+                        "Modifiche salvate"
+                    } else {
+                        "Modifiche non salvate"
+                    }
+                    .into(),
+                );
+                if esito.is_ok() {
+                    let m = ui.get_striscia();
+                    if let Some(mut f) = m.row_data(indice) {
+                        f.modificata = true;
+                        m.set_row_data(indice, f);
+                    }
+                }
+            });
+        };
+        if in_secondo_piano {
+            std::thread::spawn(move || fatto(sidecar::salva(&percorso, &ricetta)));
+        } else {
+            fatto(sidecar::salva(&percorso, &ricetta));
+        }
+    }
+
+    /// Passa alla foto `i` della cartella; la modifica in sospeso della foto lasciata si scrive prima.
+    /// shortcut: la foto si decodifica sul thread della finestra (un secondo o due per una da 24 MP); da spostare
+    /// su un thread con un segnale di attesa.
+    fn apri_indice(self: &Rc<Self>, i: usize) {
+        if i >= self.foto.len() || i == self.corrente.borrow().indice {
+            return;
+        }
+        let Some(motore) = self.motore.clone() else {
+            return;
+        };
+        if self.salvataggio.running() {
+            self.salvataggio.stop();
+            let lasciata = self.corrente.borrow().percorso.clone();
+            if let Some(p) = lasciata {
+                self.scrivi(p, false);
+            }
+        }
+        match apri_foto(self.foto[i].clone(), motore, self.puo_salvare) {
+            Ok((a, avviso)) => {
+                self.corrente.borrow_mut().indice = i;
+                self.installa(a, avviso);
+            }
+            Err(e) => {
+                eprintln!("errore: {e}");
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.set_stato_salvataggio("Foto non apribile".into());
+                }
+            }
+        }
+    }
+}
+
+/// Le caselle della striscia, con il nome e il segno delle foto già modificate; le miniature arrivano dopo.
+fn striscia_vuota(e: &Elenco) -> Vec<Fotogramma> {
+    e.foto
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Fotogramma {
+            nome: p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+                .into(),
+            miniatura: Default::default(),
+            modificata: sidecar::percorso(p).exists(),
+            selezionata: i == e.corrente,
+        })
+        .collect()
+}
+
+/// Le miniature si fanno una dopo l'altra su un thread, e ognuna entra nella striscia appena è pronta.
+fn carica_miniature(finestra: slint::Weak<Finestra>, foto: Vec<PathBuf>, fatte: Arc<AtomicUsize>) {
+    std::thread::spawn(move || {
+        for (i, p) in foto.iter().enumerate() {
+            let buf = immagine::miniatura(p, 270, 180).ok().map(|(l, a, rgb)| {
+                slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&rgb, l, a)
+            });
+            let fatte = fatte.clone();
+            if finestra
+                .upgrade_in_event_loop(move |ui| {
+                    let m = ui.get_striscia();
+                    if let (Some(buf), Some(mut f)) = (buf, m.row_data(i)) {
+                        f.miniatura = slint::Image::from_rgb8(buf);
+                        m.set_row_data(i, f);
+                    }
+                    fatte.fetch_add(1, Ordering::Relaxed);
+                })
+                .is_err()
+            {
+                return; // la finestra è chiusa
+            }
+        }
+    });
+}
+
+/// Il lavoratore che porta ogni foto sviluppata nella finestra (sul thread della finestra).
+fn avvia_lavoratore(s: Sviluppo, finestra: slint::Weak<Finestra>) -> Lavoratore {
+    Lavoratore::avvia(s, move |pronta| {
+        let _ = finestra.upgrade_in_event_loop(move |ui| {
+            if let Some(b) = pronta.lock().unwrap().take() {
+                ui.set_foto(slint::Image::from_rgb8(b));
+            }
+        });
+    })
+}
+
+/// Muove il cursore `nome` a `valore` come farebbe chi lo trascina (per le catture automatiche).
+fn imposta(ui: &Finestra, modelli: &Modelli, nome: &str, valore: f32) {
+    for (blocco, m) in modelli.iter().enumerate() {
+        if let Some(i) = m.iter().position(|p| p.etichetta == nome) {
+            return ui.invoke_modifica(blocco as i32, i as i32, valore);
+        }
+    }
+    panic!("nessun cursore si chiama {nome}");
 }
 
 fn main() {
     let ui = Finestra::new().unwrap();
-    let (mut foto, mut cattura, mut valori, mut misura) = (None, None, Vec::new(), (1440.0, 900.0));
+    let (mut percorso, mut cattura, mut valori, mut misura) =
+        (None, None, Vec::new(), (1440.0, 900.0));
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -213,23 +433,34 @@ fn main() {
                     .map(String::from)
                     .collect()
             }
-            _ => foto = Some(a),
+            _ => percorso = Some(PathBuf::from(a)),
         }
     }
-    let apertura = foto.map(|f| {
-        // le catture automatiche non scrivono accanto alle foto d'esempio
-        let (apertura, avviso) = apri_foto(&f, cattura.is_none());
-        if let Some(a) = avviso {
-            ui.set_stato_salvataggio(a.into());
+    let puo_salvare = cattura.is_none(); // le catture non scrivono accanto alle foto d'esempio
+    let (aperta, elenco, motore) = match percorso {
+        None => (None, None, None),
+        Some(p) => {
+            let fallisci = |e: String| -> ! {
+                eprintln!("errore: {e}");
+                std::process::exit(1)
+            };
+            let elenco = cartella::apri(&p).unwrap_or_else(|e| fallisci(e));
+            let motore = Sviluppo::motore().unwrap_or_else(|e| fallisci(e.to_string()));
+            let aperta = apri_foto(
+                elenco.foto[elenco.corrente].clone(),
+                motore.clone(),
+                puo_salvare,
+            )
+            .unwrap_or_else(|e| fallisci(e));
+            (Some(aperta), Some(elenco), Some(motore))
         }
-        apertura
-    });
-    let (modelli, lavoratore) = collega(&ui, apertura);
+    };
+    let sessione = Sessione::nuova(&ui, aperta, elenco, motore, puo_salvare);
     for v in valori.iter().filter(|v| !v.is_empty()) {
         let (nome, numero) = v.split_once('=').expect("--imposta vuole Nome=valore");
         imposta(
             &ui,
-            &modelli,
+            &sessione.modelli,
             nome,
             numero
                 .replace(',', ".")
@@ -245,12 +476,12 @@ fn main() {
         let u = ui.as_weak();
         let inizio = std::time::Instant::now();
         // dopo almeno un secondo e quando la foto sviluppata è arrivata in finestra
+        let sessione = sessione.clone();
         timer.start(
             slint::TimerMode::Repeated,
             std::time::Duration::from_millis(100),
             move || {
-                let fermo = lavoratore.as_ref().is_none_or(|l| l.fermo());
-                if inizio.elapsed() < std::time::Duration::from_secs(1) || !fermo {
+                if inizio.elapsed() < std::time::Duration::from_secs(1) || !sessione.fermo() {
                     return;
                 }
                 let img = u.upgrade().unwrap().window().take_snapshot().unwrap();
@@ -267,7 +498,6 @@ fn main() {
             },
         );
     }
-    // `lavoratore` vive nella chiusura della cattura; senza cattura lo tiene la finestra (callback)
     ui.run().unwrap();
 }
 
@@ -280,7 +510,7 @@ mod prove {
     fn nuova() -> Finestra {
         init_no_event_loop();
         let ui = Finestra::new().unwrap();
-        let _ = collega(&ui, None);
+        let _ = Sessione::nuova(&ui, None, None, None, false);
         ui.show().unwrap(); // i cursori nei cicli esistono solo dopo il primo layout
         ui
     }
@@ -312,33 +542,66 @@ mod prove {
             .dispatch_event(WindowEvent::KeyReleased { text });
     }
 
+    fn valore(s: &Sessione, nome: &str) -> f32 {
+        s.modelli
+            .iter()
+            .flat_map(|m| m.iter())
+            .find(|p| p.etichetta == nome)
+            .unwrap()
+            .valore
+    }
+
     #[test]
-    fn la_ricetta_accanto_alla_foto_riporta_i_cursori() {
-        let d = std::env::temp_dir().join(format!("dodgeburn-app-ricetta-{}", std::process::id()));
+    fn la_cartella_si_sfoglia_e_ogni_foto_ha_la_sua_ricetta() {
+        let d = std::env::temp_dir().join(format!("dodgeburn-app-cartella-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let foto = d.join("hero.jpg");
-        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg"), &foto).unwrap();
+        let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg");
+        let (a, b) = (d.join("a.jpg"), d.join("b.jpg"));
+        std::fs::copy(demo, &a).unwrap();
+        std::fs::copy(demo, &b).unwrap();
         let mut r = Ricetta::default();
         r.regolazioni.esposizione = 0.5;
         r.regolazioni.ombre = 40.0;
-        sidecar::salva(&foto, &r).unwrap();
+        sidecar::salva(&b, &r).unwrap();
 
         init_no_event_loop();
         let ui = Finestra::new().unwrap();
-        let (apertura, avviso) = apri_foto(foto.to_str().unwrap(), false);
-        assert!(avviso.is_none() && !apertura.salva);
-        let (modelli, _l) = collega(&ui, Some(apertura));
+        let elenco = cartella::apri(&d).unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(a.clone(), motore.clone(), false).unwrap();
+        assert!(aperta.1.is_none() && !aperta.0.salva);
+        let s = Sessione::nuova(&ui, Some(aperta), Some(elenco), Some(motore), false);
         ui.show().unwrap();
-        let valore = |nome: &str| {
-            modelli
-                .iter()
-                .flat_map(|m| m.iter())
-                .find(|p| p.etichetta == nome)
-                .unwrap()
-                .valore
-        };
-        assert_eq!((valore("Esposizione"), valore("Ombre")), (0.5, 40.0));
-        assert!((valore("Temperatura") - 5350.0).abs() < 1.0);
+        assert_eq!(ui.get_nome_file(), "a.jpg");
+        assert_eq!(ui.get_cartella_dettaglio(), "2 foto");
+        let striscia = ui.get_striscia();
+        let segni: Vec<_> = striscia
+            .iter()
+            .map(|f| (f.modificata, f.selezionata))
+            .collect();
+        assert_eq!(
+            segni,
+            [(false, true), (true, false)],
+            "il segno è sulla foto con la ricetta"
+        );
+        assert_eq!((valore(&s, "Esposizione"), valore(&s, "Ombre")), (0.0, 0.0));
+
+        ui.invoke_apri_foto(1); // un clic sulla seconda miniatura
+        assert_eq!(ui.get_nome_file(), "b.jpg");
+        assert_eq!(
+            (valore(&s, "Esposizione"), valore(&s, "Ombre")),
+            (0.5, 40.0)
+        );
+        assert!((valore(&s, "Temperatura") - 5350.0).abs() < 1.0);
+        let segni: Vec<_> = ui.get_striscia().iter().map(|f| f.selezionata).collect();
+        assert_eq!(segni, [false, true]);
+
+        ui.invoke_apri_foto(0);
+        assert_eq!(
+            (valore(&s, "Esposizione"), ui.get_nome_file().as_str()),
+            (0.0, "a.jpg")
+        );
     }
 
     #[test]

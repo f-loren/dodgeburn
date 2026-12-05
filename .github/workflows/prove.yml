@@ -55,6 +55,9 @@ jobs:
         run: |
           ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- crates/dodgeburn-app/demo/hero.jpg --dimensione 1000x760 --stato "Modifiche non salvate" --cattura cattura-stretta-${{ matrix.nome }}.png
           ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- crates/dodgeburn-app/demo/hero.jpg --senza-pannelli --cattura cattura-senza-pannelli-${{ matrix.nome }}.png
+      - name: Cartella con la striscia di miniature vere
+        shell: bash
+        run: ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- crates/dodgeburn-app/demo/s1011.jpg --cattura cattura-cartella-${{ matrix.nome }}.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:
