@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver;
 use sviluppo::{Lavoratore, Sviluppo};
 
 slint::include_modules!();
@@ -29,6 +30,9 @@ type Modelli = Rc<[Rc<VecModel<Parametro>>; 3]>;
 
 /// Quanto aspettare dopo l'ultima modifica prima di scrivere la ricetta (SPEC §3.7).
 const ATTESA_SALVATAGGIO: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Il risultato di aprire una foto, con l'avviso da mostrare.
+type Aperta = Result<(Apertura, Option<&'static str>), String>;
 
 /// Una foto aperta: lo sviluppo, dove sta e da quale ricetta si parte.
 struct Apertura {
@@ -41,11 +45,7 @@ struct Apertura {
 
 /// Apre la foto e la ricetta accanto: letta, messa da parte se illeggibile, in sola lettura se di una versione
 /// più nuova. Con `puo_salvare` falso (le catture) non si scrive mai. Restituisce anche l'avviso da mostrare.
-fn apri_foto(
-    percorso: PathBuf,
-    motore: Arc<Motore>,
-    puo_salvare: bool,
-) -> Result<(Apertura, Option<&'static str>), String> {
+fn apri_foto(percorso: PathBuf, motore: Arc<Motore>, puo_salvare: bool) -> Aperta {
     let sviluppo =
         Sviluppo::apri(&percorso, motore).map_err(|e| format!("{}: {e}", percorso.display()))?;
     let (iniziale, salva, avviso) = match sidecar::apri(&percorso) {
@@ -97,6 +97,9 @@ struct Sessione {
     formati: Vec<Vec<dati::Formato>>,
     corrente: RefCell<Corrente>,
     salvataggio: slint::Timer,
+    /// la foto che si sta decodificando su un thread: indice nella striscia e canale del risultato
+    in_arrivo: RefCell<Option<(usize, Receiver<Aperta>)>>,
+    attesa: slint::Timer,
     motore: Option<Arc<Motore>>,
     foto: Vec<PathBuf>,
     puo_salvare: bool,
@@ -169,6 +172,8 @@ impl Sessione {
                 indice,
             }),
             salvataggio: slint::Timer::default(),
+            in_arrivo: RefCell::new(None),
+            attesa: slint::Timer::default(),
             motore,
             foto,
             puo_salvare,
@@ -242,7 +247,8 @@ impl Sessione {
     }
 
     fn fermo(&self) -> bool {
-        self.miniature.load(Ordering::Relaxed) >= self.foto.len()
+        self.in_arrivo.borrow().is_none()
+            && self.miniature.load(Ordering::Relaxed) >= self.foto.len()
             && self
                 .corrente
                 .borrow()
@@ -313,25 +319,63 @@ impl Sessione {
         }
     }
 
-    /// Passa alla foto `i` della cartella; la modifica in sospeso della foto lasciata si scrive prima.
-    /// shortcut: la foto si decodifica sul thread della finestra (un secondo o due per una da 24 MP); da spostare
-    /// su un thread con un segnale di attesa.
+    /// Passa alla foto `i` della cartella: la decodifica va su un thread e la finestra resta viva; l'ultima
+    /// richiesta vince. La foto lasciata si scrive quando la nuova è arrivata, non prima.
     fn apri_indice(self: &Rc<Self>, i: usize) {
-        if i >= self.foto.len() || i == self.corrente.borrow().indice {
+        if i >= self.foto.len()
+            || i == self.corrente.borrow().indice
+            || self
+                .in_arrivo
+                .borrow()
+                .as_ref()
+                .is_some_and(|(j, _)| *j == i)
+        {
             return;
         }
         let Some(motore) = self.motore.clone() else {
             return;
         };
-        if self.salvataggio.running() {
-            self.salvataggio.stop();
-            let lasciata = self.corrente.borrow().percorso.clone();
-            if let Some(p) = lasciata {
-                self.scrivi(p, false);
-            }
+        let (invia, ricevi) = std::sync::mpsc::channel();
+        let (percorso, puo_salvare) = (self.foto[i].clone(), self.puo_salvare);
+        std::thread::spawn(move || {
+            let _ = invia.send(apri_foto(percorso, motore, puo_salvare));
+        });
+        *self.in_arrivo.borrow_mut() = Some((i, ricevi));
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_stato_salvataggio("Apro la foto…".into());
         }
-        match apri_foto(self.foto[i].clone(), motore, self.puo_salvare) {
+        let dentro = self.clone();
+        self.attesa.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(20),
+            move || dentro.foto_arrivata(),
+        );
+    }
+
+    /// Se la foto richiesta è pronta la mette in finestra, dopo aver scritto la ricetta di quella lasciata.
+    fn foto_arrivata(self: &Rc<Self>) {
+        let (i, esito) = {
+            let attesa = self.in_arrivo.borrow();
+            let Some((i, ricevi)) = attesa.as_ref() else {
+                return self.attesa.stop();
+            };
+            match ricevi.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Ok(e) => (*i, e),
+                Err(_) => (*i, Err("il thread di apertura si è fermato".to_string())),
+            }
+        };
+        self.attesa.stop();
+        *self.in_arrivo.borrow_mut() = None;
+        match esito {
             Ok((a, avviso)) => {
+                if self.salvataggio.running() {
+                    self.salvataggio.stop();
+                    let lasciata = self.corrente.borrow().percorso.clone();
+                    if let Some(p) = lasciata {
+                        self.scrivi(p, false);
+                    }
+                }
                 self.corrente.borrow_mut().indice = i;
                 self.installa(a, avviso);
             }
@@ -542,6 +586,16 @@ mod prove {
             .dispatch_event(WindowEvent::KeyReleased { text });
     }
 
+    /// Fa girare i timer finché la foto richiesta non è in finestra.
+    fn attendi(s: &Sessione) {
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while s.in_arrivo.borrow().is_some() {
+            assert!(std::time::Instant::now() < limite, "la foto non arriva");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20)); // i timer della prova seguono un orologio finto
+        }
+    }
+
     fn valore(s: &Sessione, nome: &str) -> f32 {
         s.modelli
             .iter()
@@ -588,6 +642,7 @@ mod prove {
         assert_eq!((valore(&s, "Esposizione"), valore(&s, "Ombre")), (0.0, 0.0));
 
         ui.invoke_apri_foto(1); // un clic sulla seconda miniatura
+        attendi(&s);
         assert_eq!(ui.get_nome_file(), "b.jpg");
         assert_eq!(
             (valore(&s, "Esposizione"), valore(&s, "Ombre")),
@@ -598,6 +653,7 @@ mod prove {
         assert_eq!(segni, [false, true]);
 
         ui.invoke_apri_foto(0);
+        attendi(&s);
         assert_eq!(
             (valore(&s, "Esposizione"), ui.get_nome_file().as_str()),
             (0.0, "a.jpg")
