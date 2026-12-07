@@ -16,11 +16,12 @@ use dodgeburn_motore::immagine;
 use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::sidecar::{self, Esito, Ricetta};
 use slint::{ComponentHandle, Model, VecModel};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver;
 use sviluppo::{Lavoratore, Sviluppo};
 
 slint::include_modules!();
@@ -29,6 +30,9 @@ type Modelli = Rc<[Rc<VecModel<Parametro>>; 3]>;
 
 /// Quanto aspettare dopo l'ultima modifica prima di scrivere la ricetta (SPEC §3.7).
 const ATTESA_SALVATAGGIO: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Il risultato di aprire una foto, con l'avviso da mostrare.
+type Aperta = Result<(Apertura, Option<&'static str>), String>;
 
 /// Una foto aperta: lo sviluppo, dove sta e da quale ricetta si parte.
 struct Apertura {
@@ -41,11 +45,7 @@ struct Apertura {
 
 /// Apre la foto e la ricetta accanto: letta, messa da parte se illeggibile, in sola lettura se di una versione
 /// più nuova. Con `puo_salvare` falso (le catture) non si scrive mai. Restituisce anche l'avviso da mostrare.
-fn apri_foto(
-    percorso: PathBuf,
-    motore: Arc<Motore>,
-    puo_salvare: bool,
-) -> Result<(Apertura, Option<&'static str>), String> {
+fn apri_foto(percorso: PathBuf, motore: Arc<Motore>, puo_salvare: bool) -> Aperta {
     let sviluppo =
         Sviluppo::apri(&percorso, motore).map_err(|e| format!("{}: {e}", percorso.display()))?;
     let (iniziale, salva, avviso) = match sidecar::apri(&percorso) {
@@ -97,6 +97,13 @@ struct Sessione {
     formati: Vec<Vec<dati::Formato>>,
     corrente: RefCell<Corrente>,
     salvataggio: slint::Timer,
+    /// la foto che si sta decodificando su un thread: indice nella striscia e canale del risultato
+    in_arrivo: RefCell<Option<(usize, Receiver<Aperta>)>>,
+    attesa: slint::Timer,
+    /// l'ultima foto chiesta con un clic, se non è ancora arrivata
+    voluta: Cell<Option<usize>>,
+    /// lo stato di salvataggio da rimettere se la richiesta si annulla
+    stato_prima: RefCell<slint::SharedString>,
     motore: Option<Arc<Motore>>,
     foto: Vec<PathBuf>,
     puo_salvare: bool,
@@ -169,6 +176,10 @@ impl Sessione {
                 indice,
             }),
             salvataggio: slint::Timer::default(),
+            in_arrivo: RefCell::new(None),
+            attesa: slint::Timer::default(),
+            voluta: Cell::new(None),
+            stato_prima: RefCell::new(Default::default()),
             motore,
             foto,
             puo_salvare,
@@ -242,7 +253,8 @@ impl Sessione {
     }
 
     fn fermo(&self) -> bool {
-        self.miniature.load(Ordering::Relaxed) >= self.foto.len()
+        self.in_arrivo.borrow().is_none()
+            && self.miniature.load(Ordering::Relaxed) >= self.foto.len()
             && self
                 .corrente
                 .borrow()
@@ -313,25 +325,88 @@ impl Sessione {
         }
     }
 
-    /// Passa alla foto `i` della cartella; la modifica in sospeso della foto lasciata si scrive prima.
-    /// shortcut: la foto si decodifica sul thread della finestra (un secondo o due per una da 24 MP); da spostare
-    /// su un thread con un segnale di attesa.
+    /// Il clic su una miniatura. La decodifica va su un thread e la finestra resta viva; se ne fa una sola alla volta
+    /// e si ricorda solo l'ultima richiesta (`voluta`). Un clic sulla foto corrente annulla la richiesta.
     fn apri_indice(self: &Rc<Self>, i: usize) {
-        if i >= self.foto.len() || i == self.corrente.borrow().indice {
+        if i >= self.foto.len() || self.motore.is_none() {
             return;
         }
+        if i == self.corrente.borrow().indice {
+            self.voluta.set(None);
+            if self.in_arrivo.borrow().is_none() {
+                self.ripristina_stato();
+            }
+            return;
+        }
+        self.voluta.set(Some(i));
+        if self.in_arrivo.borrow().is_none() {
+            if let Some(ui) = self.ui.upgrade() {
+                *self.stato_prima.borrow_mut() = ui.get_stato_salvataggio();
+                ui.set_stato_salvataggio("Apro la foto…".into());
+            }
+            self.avvia_apertura(i);
+        }
+    }
+
+    fn ripristina_stato(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_stato_salvataggio(self.stato_prima.borrow().clone());
+        }
+    }
+
+    fn avvia_apertura(self: &Rc<Self>, i: usize) {
         let Some(motore) = self.motore.clone() else {
             return;
         };
-        if self.salvataggio.running() {
-            self.salvataggio.stop();
-            let lasciata = self.corrente.borrow().percorso.clone();
-            if let Some(p) = lasciata {
-                self.scrivi(p, false);
+        let (invia, ricevi) = std::sync::mpsc::channel();
+        let (percorso, puo_salvare) = (self.foto[i].clone(), self.puo_salvare);
+        std::thread::spawn(move || {
+            let _ = invia.send(apri_foto(percorso, motore, puo_salvare));
+        });
+        *self.in_arrivo.borrow_mut() = Some((i, ricevi));
+        let dentro = self.clone();
+        self.attesa.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(20),
+            move || dentro.foto_arrivata(),
+        );
+    }
+
+    /// Se la foto in apertura è pronta: la mette in finestra (dopo aver scritto la ricetta di quella lasciata) solo
+    /// se è ancora quella voluta, altrimenti la scarta e parte la voluta, se c'è.
+    fn foto_arrivata(self: &Rc<Self>) {
+        let (i, esito) = {
+            let attesa = self.in_arrivo.borrow();
+            let Some((i, ricevi)) = attesa.as_ref() else {
+                return self.attesa.stop();
+            };
+            match ricevi.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Ok(e) => (*i, e),
+                Err(_) => (*i, Err("il thread di apertura si è fermato".to_string())),
             }
+        };
+        self.attesa.stop();
+        *self.in_arrivo.borrow_mut() = None;
+        let voluta = self.voluta.get();
+        if voluta != Some(i) {
+            drop(esito); // superata: libera subito la memoria
+            match voluta {
+                Some(k) => self.avvia_apertura(k),
+                None => self.ripristina_stato(),
+            }
+            return;
         }
-        match apri_foto(self.foto[i].clone(), motore, self.puo_salvare) {
+        self.voluta.set(None);
+        match esito {
             Ok((a, avviso)) => {
+                if self.salvataggio.running() {
+                    self.salvataggio.stop();
+                    let lasciata = self.corrente.borrow().percorso.clone();
+                    if let Some(p) = lasciata {
+                        self.scrivi(p, false);
+                    }
+                }
                 self.corrente.borrow_mut().indice = i;
                 self.installa(a, avviso);
             }
@@ -542,6 +617,16 @@ mod prove {
             .dispatch_event(WindowEvent::KeyReleased { text });
     }
 
+    /// Fa girare i timer finché la foto richiesta non è in finestra.
+    fn attendi(s: &Sessione) {
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while s.in_arrivo.borrow().is_some() || s.voluta.get().is_some() {
+            assert!(std::time::Instant::now() < limite, "la foto non arriva");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20)); // i timer della prova seguono un orologio finto
+        }
+    }
+
     fn valore(s: &Sessione, nome: &str) -> f32 {
         s.modelli
             .iter()
@@ -588,6 +673,7 @@ mod prove {
         assert_eq!((valore(&s, "Esposizione"), valore(&s, "Ombre")), (0.0, 0.0));
 
         ui.invoke_apri_foto(1); // un clic sulla seconda miniatura
+        attendi(&s);
         assert_eq!(ui.get_nome_file(), "b.jpg");
         assert_eq!(
             (valore(&s, "Esposizione"), valore(&s, "Ombre")),
@@ -598,10 +684,53 @@ mod prove {
         assert_eq!(segni, [false, true]);
 
         ui.invoke_apri_foto(0);
+        attendi(&s);
         assert_eq!(
             (valore(&s, "Esposizione"), ui.get_nome_file().as_str()),
             (0.0, "a.jpg")
         );
+    }
+
+    #[test]
+    fn clic_rapidi_vince_l_ultimo_e_una_sola_apertura_alla_volta() {
+        let d = std::env::temp_dir().join(format!("dodgeburn-app-clic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg");
+        for n in ["a", "b", "c", "d"] {
+            std::fs::copy(demo, d.join(format!("{n}.jpg"))).unwrap();
+        }
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(d.join("a.jpg"), motore.clone(), false).unwrap();
+        let s = Sessione::nuova(
+            &ui,
+            Some(aperta),
+            cartella::apri(&d).ok(),
+            Some(motore),
+            false,
+        );
+        ui.show().unwrap();
+        let nome = || ui.get_nome_file().to_string();
+
+        // da A clic su B e poi di nuovo su A prima che B arrivi: resta A
+        ui.invoke_apri_foto(1);
+        ui.invoke_apri_foto(0);
+        attendi(&s);
+        assert_eq!(nome(), "a.jpg");
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+
+        // B, C, D di fila: si apre solo B (una alla volta), si ricorda D, e alla fine si è su D senza passare da C
+        ui.invoke_apri_foto(1);
+        ui.invoke_apri_foto(2);
+        ui.invoke_apri_foto(3);
+        assert_eq!(s.in_arrivo.borrow().as_ref().map(|(i, _)| *i), Some(1));
+        assert_eq!(s.voluta.get(), Some(3));
+        attendi(&s);
+        assert_eq!(nome(), "d.jpg");
+        let scelte: Vec<_> = ui.get_striscia().iter().map(|f| f.selezionata).collect();
+        assert_eq!(scelte, [false, false, false, true]);
     }
 
     #[test]
