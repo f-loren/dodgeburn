@@ -7,6 +7,7 @@
 use crate::colore::{Mat3, REC2020_A_SRGB, Rgb, per, srgb_codifica};
 use crate::regolazioni::Regolazioni;
 use crate::toni;
+use crate::vista::Vista;
 use crate::{Errore, errore};
 use crate::{jpeg, metadati};
 use image::{
@@ -35,6 +36,8 @@ pub struct Immagine {
     pub rgb: Vec<f32>,
     /// Cosa è andato storto senza fermare l'apertura (profilo illeggibile: letta come sRGB).
     pub avviso: Option<String>,
+    /// Come la scena diventa schermo: i RAW passano dalla sigmoide, JPEG e PNG vanno così come sono (R41).
+    pub vista: Vista,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,6 +105,9 @@ pub fn miniatura(
     larghezza: u32,
     altezza: u32,
 ) -> Result<(u32, u32, Vec<u8>), Errore> {
+    if crate::raw::e_raw(percorso) {
+        return crate::raw::miniatura(percorso, larghezza, altezza);
+    }
     let mut dec = ImageReader::open(percorso)
         .map_err(errore)?
         .with_guessed_format()
@@ -115,8 +121,11 @@ pub fn miniatura(
     Ok((rgb.width(), rgb.height(), rgb.into_raw()))
 }
 
-/// Apre un JPEG, PNG o TIFF in sola lettura, applica l'orientamento EXIF e porta i colori in Rec. 2020 lineare.
+/// Apre un RAW (con rawler) o un JPEG, PNG o TIFF in sola lettura, applica l'orientamento EXIF e porta i colori in Rec. 2020 lineare.
 pub fn apri(percorso: &Path) -> Result<Immagine, Errore> {
+    if crate::raw::e_raw(percorso) {
+        return crate::raw::apri(percorso);
+    }
     let mut dec = ImageReader::open(percorso)
         .map_err(errore)?
         .with_guessed_format()
@@ -155,6 +164,7 @@ pub fn apri(percorso: &Path) -> Result<Immagine, Errore> {
         altezza,
         rgb,
         avviso,
+        vista: Vista::Passthrough,
     })
 }
 
@@ -285,6 +295,7 @@ impl Immagine {
             altezza: na,
             rgb,
             avviso: None,
+            vista: self.vista,
         }))
     }
 
@@ -297,6 +308,7 @@ impl Immagine {
                 altezza: self.altezza,
                 rgb: self.rgb.clone(),
                 avviso: None,
+                vista: self.vista,
             },
         }
     }
@@ -319,7 +331,7 @@ impl Immagine {
         };
         let mut out = Vec::with_capacity(self.rgb.len());
         for p in self.rgb.chunks_exact(3) {
-            let c: Rgb = per(&m, [p[0], p[1], p[2]]);
+            let c: Rgb = per(&m, self.vista.applica([p[0], p[1], p[2]]));
             out.extend(c.map(|v| tabella[(v.clamp(0.0, 1.0) * (N - 1) as f32).round() as usize]));
         }
         out
@@ -350,7 +362,7 @@ fn codifica(
             return Err(errore("annullata"));
         }
         for p in riga.chunks_exact(3) {
-            let c: Rgb = per(&m, [p[0], p[1], p[2]]);
+            let c: Rgb = per(&m, img.vista.applica([p[0], p[1], p[2]]));
             out.extend(c.map(|v| srgb_codifica(v.clamp(0.0, 1.0))));
         }
     }
@@ -442,6 +454,7 @@ mod prove {
             altezza: 1,
             rgb,
             avviso: None,
+            vista: Vista::Passthrough,
         };
         let (_, _, esatto) = codifica(&img, Spazio::Srgb, None, &AtomicBool::new(false)).unwrap();
         for (a, b) in img.in_8bit(Spazio::Srgb).iter().zip(&esatto) {
@@ -587,6 +600,7 @@ mod prove {
             altezza: 1,
             rgb,
             avviso: None,
+            vista: Vista::Passthrough,
         };
         // dall'sRGB lineare al Rec. 2020 lineare, come farebbe apri()
         let rgb = sorg
@@ -699,6 +713,7 @@ mod prove {
             altezza: 20,
             rgb: vec![0.2; 40 * 20 * 3],
             avviso: None,
+            vista: Vista::Passthrough,
         };
         let no = AtomicBool::new(false);
         let (l, a, v) = codifica(&img, Spazio::Srgb, Some(10), &no).unwrap();
@@ -715,6 +730,7 @@ mod prove {
             altezza: a as u32,
             rgb: vec![0.0; l * a * 3],
             avviso: None,
+            vista: Vista::Passthrough,
         };
         for (i, p) in img.rgb.chunks_exact_mut(3).enumerate() {
             p.fill(if i % l < l / 2 { 0.004 } else { 0.5 });
@@ -736,6 +752,7 @@ mod prove {
         let mut ferma = Immagine {
             rgb: prima.clone(),
             avviso: None,
+            vista: Vista::Passthrough,
             ..img
         };
         ferma.regola(&Regolazioni::default());

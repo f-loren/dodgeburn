@@ -9,9 +9,11 @@ pub mod gpu;
 pub mod immagine;
 mod jpeg;
 mod metadati;
+pub mod raw;
 pub mod regolazioni;
 pub mod sidecar;
 pub mod toni;
+pub mod vista;
 
 #[derive(Debug)]
 pub struct Errore(pub String);
