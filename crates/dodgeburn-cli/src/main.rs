@@ -1,4 +1,4 @@
-//! Il motore senza finestra. Uso: `dodgeburn info`, `dodgeburn prova <file.png>`; con DODGEBURN_SOFTWARE=1 usa la GPU software.
+//! Il motore senza finestra. Uso: `dodgeburn info`, `dodgeburn raw info|sviluppa`, `dodgeburn prova <file.png>`; con DODGEBURN_SOFTWARE=1 usa la GPU software.
 
 use dodgeburn_motore::immagine::{self, Formato, Spazio, Uscita};
 use dodgeburn_motore::regolazioni::Regolazioni;
@@ -33,6 +33,20 @@ fn esegui() -> Result<(), Errore> {
                 .map_err(|e| Errore(e.to_string()))
         }
         ["esporta", sorgente, dest, opzioni @ ..] => esporta(sorgente, dest, opzioni),
+        // per le prove di colore sui RAW (SPEC §5, C1, C2, C8)
+        ["raw", "info", file] => {
+            let i = dodgeburn_motore::raw::info(Path::new(file))?;
+            println!("{} {} {}x{} bianco {:?}", i.marca, i.modello, i.larghezza, i.altezza, i.bianco);
+            Ok(())
+        }
+        ["raw", "sviluppa", file, dest, ev @ ..] => {
+            let mut img = immagine::apri(Path::new(file))?;
+            if let [ev] = ev {
+                let esposizione = ev.parse().map_err(|_| Errore("l'esposizione è in stop, per esempio -0.55".into()))?;
+                img.regola(&Regolazioni { esposizione, ..Default::default() });
+            }
+            immagine::scrivi_per_le_prove(&img, Path::new(dest))
+        }
         ["ricetta", "mostra", foto] => {
             println!("{:?}", sidecar::apri(Path::new(foto))?);
             Ok(())
