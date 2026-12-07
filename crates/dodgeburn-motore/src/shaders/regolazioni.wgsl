@@ -310,20 +310,23 @@ fn luminosita(rgb: vec3f) -> vec3f {
     return vec3f(l_nuova) + (scalato - vec3f(l_nuova)) * (compressa / quota);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn sviluppa(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= p.larghezza || id.y >= p.righe { return; }
-    let y = p.y0 + id.y;
-    let i = (id.y * p.larghezza + id.x) * 3u;
-    var rgb = vec3f(ingresso[i], ingresso[i + 1u], ingresso[i + 2u]);
-    rgb = bilanciamento(rgb, p.temperatura, p.tinta);
+// Un pixel in Rec. 2020 lineare, come `Regolazioni::applica`; lo usa anche la composizione dei livelli.
+fn regola(ingresso_rgb: vec3f, x: u32, y: u32) -> vec3f {
+    var rgb = bilanciamento(ingresso_rgb, p.temperatura, p.tinta);
     rgb = rgb * exp2(p.esposizione);
     if p.con_analisi != 0u {
-        rgb = luci_e_ombre(rgb, guida_ev(id.x, y) + p.esposizione_limitata);
+        rgb = luci_e_ombre(rgb, guida_ev(x, y) + p.esposizione_limitata);
         rgb = contrasto(rgb);
     }
     rgb = saturazione_e_vividezza(rgb, p.saturazione, p.vividezza);
-    rgb = luminosita(punto_nero(rgb));
+    return luminosita(punto_nero(rgb));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn sviluppa(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= p.larghezza || id.y >= p.righe { return; }
+    let i = (id.y * p.larghezza + id.x) * 3u;
+    let rgb = regola(vec3f(ingresso[i], ingresso[i + 1u], ingresso[i + 2u]), id.x, p.y0 + id.y);
     uscita[i] = rgb.x;
     uscita[i + 1u] = rgb.y;
     uscita[i + 2u] = rgb.z;
