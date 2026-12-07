@@ -13,4 +13,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 moxcms = "0.8"
 xmp_toolkit = "1.12"
 kamadak-exif = "0.6"
+
+# jpegli compila libjpegli con cmake; su Windows (MSVC) la libreria finisce in una sottocartella per configurazione
+# che il suo build.rs non cerca, e il collegamento fallisce: lì i JPEG escono col codificatore di `image`.
+[target.'cfg(not(windows))'.dependencies]
 jpegli = "0.1.0"
