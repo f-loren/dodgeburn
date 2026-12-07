@@ -8,6 +8,7 @@
 mod cartella;
 mod dati;
 mod formato;
+mod istogramma;
 mod sviluppo;
 
 use cartella::Elenco;
@@ -472,8 +473,9 @@ fn carica_miniature(finestra: slint::Weak<Finestra>, foto: Vec<PathBuf>, fatte: 
 fn avvia_lavoratore(s: Sviluppo, finestra: slint::Weak<Finestra>) -> Lavoratore {
     Lavoratore::avvia(s, move |pronta| {
         let _ = finestra.upgrade_in_event_loop(move |ui| {
-            if let Some(b) = pronta.lock().unwrap().take() {
-                ui.set_foto(slint::Image::from_rgb8(b));
+            if let Some(s) = pronta.lock().unwrap().take() {
+                ui.set_foto(slint::Image::from_rgb8(s.pixel));
+                istogramma::mostra(&ui, &s.istogramma);
             }
         });
     })

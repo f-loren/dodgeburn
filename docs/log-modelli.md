@@ -4,3 +4,4 @@
 
 - 2026-12-03 · schermata 01: tema, componenti, finestra statica · livello 1 (Sonnet) → 1 · nessuna · PR aperta · non misurato
 - 2026-12-03 · motore: colore e regolazioni di riferimento su CPU · livello 1 (Sonnet) → 1 · nessuna · PR aperta · non misurato
+2026-12-07 · istogramma sulla GPU (shader, collegamento in finestra) · livello 1 Sonnet → usato 1 · nessuna scalata · prove verdi (cloud, lavapipe), tempi sul Mac non misurati · consumo non misurato

@@ -4,6 +4,7 @@
 //! shortcut: analisi sulla CPU e foto che passa da un buffer, non da una texture; da cambiare quando la foto va a schermo.
 
 use crate::immagine::Immagine;
+use crate::istogramma::Istogramma;
 use crate::regolazioni::Regolazioni;
 use crate::toni::{Analisi, analizza};
 use crate::{Errore, Motore, errore};
@@ -36,6 +37,29 @@ impl Motore {
         self.sviluppa_a_bande(img, r, analisi, tetto)
     }
 
+    /// Come `sviluppa_con`, con in più l'istogramma della foto sviluppata, contato sulla GPU nello stesso giro.
+    pub fn sviluppa_con_istogramma(
+        &self,
+        img: &Immagine,
+        r: &Regolazioni,
+        analisi: Option<&Analisi>,
+    ) -> Result<(Vec<f32>, Istogramma), Errore> {
+        let tetto = self.device.limits().max_storage_buffer_binding_size / 2;
+        self.sviluppa_con_istogramma_a_bande(img, r, analisi, tetto)
+    }
+
+    /// Come `sviluppa_con_istogramma`, con bande di al più `tetto` byte.
+    pub fn sviluppa_con_istogramma_a_bande(
+        &self,
+        img: &Immagine,
+        r: &Regolazioni,
+        analisi: Option<&Analisi>,
+        tetto: u64,
+    ) -> Result<(Vec<f32>, Istogramma), Errore> {
+        let (pixel, h) = self.sviluppa_e_conta(img, r, analisi, tetto, true)?;
+        Ok((pixel, h.expect("contato")))
+    }
+
     /// Come `sviluppa_con`, con bande di al più `tetto` byte (le prove lo abbassano per provare le bande).
     pub fn sviluppa_a_bande(
         &self,
@@ -44,6 +68,17 @@ impl Motore {
         analisi: Option<&Analisi>,
         tetto: u64,
     ) -> Result<Vec<f32>, Errore> {
+        Ok(self.sviluppa_e_conta(img, r, analisi, tetto, false)?.0)
+    }
+
+    fn sviluppa_e_conta(
+        &self,
+        img: &Immagine,
+        r: &Regolazioni,
+        analisi: Option<&Analisi>,
+        tetto: u64,
+        conta: bool,
+    ) -> Result<(Vec<f32>, Option<Istogramma>), Errore> {
         let (l, a) = (img.larghezza as usize, img.altezza as usize);
         let (guida, (cl, ca)) = analisi.map_or((&[0.0][..], (1, 1)), |x| x.celle());
         let p = analisi
@@ -90,6 +125,7 @@ impl Motore {
         );
         let b_param = buffer(22 * 4, dal_cpu);
 
+        let conteggio = conta.then(|| self.conteggio());
         let righe_per_banda = ((tetto / (l as u64 * 12)) as usize).clamp(1, a);
         let mut fuori = Vec::with_capacity(img.rgb.len());
         for y0 in (0..a).step_by(righe_per_banda) {
@@ -157,6 +193,9 @@ impl Motore {
                 passo.set_bind_group(0, &gruppo, &[]);
                 passo.dispatch_workgroups((l as u32).div_ceil(8), (righe as u32).div_ceil(8), 1);
             }
+            if let Some(c) = &conteggio {
+                c.aggiungi(self, &mut enc, &b_out);
+            }
             enc.copy_buffer_to_buffer(&b_out, 0, &b_lettura, 0, n);
             self.queue.submit([enc.finish()]);
 
@@ -174,6 +213,6 @@ impl Motore {
                     .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
             );
         }
-        Ok(fuori)
+        Ok((fuori, conteggio.map(|c| c.leggi(self)).transpose()?))
     }
 }
