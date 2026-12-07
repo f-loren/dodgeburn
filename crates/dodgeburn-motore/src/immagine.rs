@@ -9,10 +9,11 @@ use crate::regolazioni::Regolazioni;
 use crate::toni;
 use crate::vista::Vista;
 use crate::{Errore, errore};
+use crate::{jpeg, metadati};
 use image::{
     DynamicImage, ExtendedColorType, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader,
     Rgb as Px,
-    codecs::{jpeg::JpegEncoder, png::PngEncoder, tiff::TiffEncoder},
+    codecs::png::PngEncoder,
     imageops::{self, FilterType},
 };
 use moxcms::{ColorProfile, Layout, ToneReprCurve, TransformOptions};
@@ -66,6 +67,8 @@ pub struct Uscita<'a> {
     pub protetti: &'a [&'a Path],
     /// Consente di sostituire un file che esiste già e non è protetto.
     pub sovrascrivi: bool,
+    /// Il file da cui portare i metadati (EXIF, GPS, autore); `None` li toglie tutti. Il profilo colore c'è sempre.
+    pub metadati: Option<&'a Path>,
 }
 
 /// Profilo ICC da incorporare. moxcms scrive l'ora di creazione a ogni `encode` e non c'è modo di dargliela:
@@ -377,6 +380,10 @@ pub fn esporta(
     controlla_destinazione(dest, u)?;
     let (l, a, valori) = codifica(img, u.spazio, u.lato_lungo, annulla)?;
     let icc = profilo_icc(u.spazio)?;
+    let campi = match u.metadati {
+        Some(o) => metadati::da_mantenere(o, u.spazio, l, a)?,
+        None => vec![],
+    };
 
     let sedici = matches!(
         u.formato,
@@ -405,28 +412,24 @@ pub fn esporta(
         w: BufWriter::new(file),
         annulla,
     };
+    let exif = metadati::blocco_exif(&campi)?;
     let r = match u.formato {
-        Formato::Jpeg(q) => {
-            let mut e = JpegEncoder::new_with_quality(&mut w, q.clamp(1, 100));
-            e.set_icc_profile(icc).map_err(errore)?;
-            e.write_image(&byte, l, a, tipo)
-        }
+        Formato::Jpeg(q) => jpeg::scrivi(&mut w, &byte, (l, a), q, &icc, exif.as_deref(), annulla),
         Formato::Png { .. } => {
             let mut e = PngEncoder::new(&mut w);
             e.set_icc_profile(icc).map_err(errore)?;
-            e.write_image(&byte, l, a, tipo)
+            if let Some(x) = exif {
+                e.set_exif_metadata(x).map_err(errore)?;
+            }
+            e.write_image(&byte, l, a, tipo).map_err(errore)
         }
-        Formato::Tiff { .. } => {
-            let mut e = TiffEncoder::new(&mut w);
-            e.set_icc_profile(icc).map_err(errore)?;
-            e.write_image(&byte, l, a, tipo)
-        }
+        Formato::Tiff { .. } => metadati::scrivi_tiff(&mut w, &byte, l, a, sedici, &icc, &campi),
     };
     r.map_err(|e| {
         if annulla.load(Relaxed) {
             errore("annullata")
         } else {
-            errore(e)
+            e
         }
     })?;
     let file = w.w.into_inner().map_err(|e| errore(e.error()))?;
@@ -490,6 +493,7 @@ mod prove {
             lato_lungo: None,
             protetti,
             sovrascrivi: false,
+            metadati: None,
         }
     }
 
