@@ -350,7 +350,12 @@ impl Sessione {
 
     fn ripristina_stato(&self) {
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_stato_salvataggio(self.stato_prima.borrow().clone());
+            let stato = if self.salvataggio.running() {
+                "Modifiche non salvate".into() // un cursore mosso nel frattempo aspetta ancora di essere scritto
+            } else {
+                self.stato_prima.borrow().clone()
+            };
+            ui.set_stato_salvataggio(stato);
         }
     }
 
@@ -617,13 +622,14 @@ mod prove {
             .dispatch_event(WindowEvent::KeyReleased { text });
     }
 
-    /// Fa girare i timer finché la foto richiesta non è in finestra.
-    fn attendi(s: &Sessione) {
-        let limite = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    /// Aspetta che la foto richiesta sia in finestra: chiede il risultato a mano, senza far correre i timer
+    /// (così il salvataggio, che aspetta due secondi, non scatta mentre si aspetta).
+    fn attendi(s: &Rc<Sessione>) {
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while s.in_arrivo.borrow().is_some() || s.voluta.get().is_some() {
             assert!(std::time::Instant::now() < limite, "la foto non arriva");
             std::thread::sleep(std::time::Duration::from_millis(10));
-            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20)); // i timer della prova seguono un orologio finto
+            s.foto_arrivata();
         }
     }
 
@@ -731,6 +737,35 @@ mod prove {
         assert_eq!(nome(), "d.jpg");
         let scelte: Vec<_> = ui.get_striscia().iter().map(|f| f.selezionata).collect();
         assert_eq!(scelte, [false, false, false, true]);
+    }
+
+    #[test]
+    fn annullare_l_apertura_non_nasconde_una_modifica_ancora_da_salvare() {
+        let d = std::env::temp_dir().join(format!("dodgeburn-app-annulla-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg");
+        for n in ["a", "b"] {
+            std::fs::copy(demo, d.join(format!("{n}.jpg"))).unwrap();
+        }
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(d.join("a.jpg"), motore.clone(), true).unwrap();
+        let s = Sessione::nuova(
+            &ui,
+            Some(aperta),
+            cartella::apri(&d).ok(),
+            Some(motore),
+            true,
+        );
+        ui.show().unwrap();
+        ui.invoke_apri_foto(1);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5); // mentre B si apre si muove un cursore di A
+        ui.invoke_apri_foto(0); // e si torna ad A
+        attendi(&s);
+        assert_eq!(ui.get_nome_file(), "a.jpg");
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
     }
 
     #[test]
