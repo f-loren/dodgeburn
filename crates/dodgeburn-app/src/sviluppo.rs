@@ -56,6 +56,7 @@ impl Sviluppo {
             altezza: a,
             rgb,
             avviso: None,
+            vista: self.base.vista,
         };
         Ok(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
             &sviluppata.in_8bit(Spazio::Srgb),

@@ -31,6 +31,7 @@ fn foto() -> Immagine {
         altezza: a as u32,
         rgb,
         avviso: None,
+        vista: dodgeburn_motore::vista::Vista::Passthrough,
     }
 }
 

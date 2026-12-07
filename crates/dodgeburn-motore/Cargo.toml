@@ -12,3 +12,4 @@ pollster.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
 moxcms = "0.8"
 xmp_toolkit = "1.12"
+rawler = "0.8.0"
