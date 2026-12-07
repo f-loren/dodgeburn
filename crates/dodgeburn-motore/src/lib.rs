@@ -4,8 +4,11 @@
 use std::fmt;
 
 pub mod colore;
+pub mod exif;
 pub mod gpu;
 pub mod immagine;
+mod jpeg;
+mod metadati;
 pub mod regolazioni;
 pub mod sidecar;
 pub mod toni;
