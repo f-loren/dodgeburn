@@ -47,14 +47,14 @@ fn esegui() -> Result<(), Errore> {
             }
             Ok(())
         }
-        _ => Err(Errore("uso: dodgeburn info | prova <file.png> | esporta <sorgente> <destinazione> [--p3] [--16] [--lato N] [--qualita N] [--sovrascrivi] [--esposizione N --contrasto N --alte-luci N --ombre N --punto-nero N --luminosita N --temperatura N --tinta N --saturazione N --vividezza N]  (DODGEBURN_SOFTWARE=1 per la GPU software)".into())),
+        _ => Err(Errore("uso: dodgeburn info | prova <file.png> | esporta <sorgente> <destinazione> [--p3] [--16] [--lato N] [--qualita N] [--sovrascrivi] [--senza-metadati] [--esposizione N --contrasto N --alte-luci N --ombre N --punto-nero N --luminosita N --temperatura N --tinta N --saturazione N --vividezza N]  (DODGEBURN_SOFTWARE=1 per la GPU software)".into())),
     }
 }
 
 /// Il formato lo dice l'estensione della destinazione (.jpg, .png, .tif).
 fn esporta(sorgente: &str, dest: &str, opzioni: &[&str]) -> Result<(), Errore> {
-    let (mut spazio, mut sedici, mut lato, mut qualita, mut sovrascrivi) =
-        (Spazio::Srgb, false, None, 92, false);
+    let (mut spazio, mut sedici, mut lato, mut qualita, mut sovrascrivi, mut metadati) =
+        (Spazio::Srgb, false, None, 92, false, true);
     let mut regolazioni = Regolazioni::default();
     let mut it = opzioni.iter();
     while let Some(&o) = it.next() {
@@ -67,6 +67,7 @@ fn esporta(sorgente: &str, dest: &str, opzioni: &[&str]) -> Result<(), Errore> {
             "--p3" => spazio = Spazio::DisplayP3,
             "--16" => sedici = true,
             "--sovrascrivi" => sovrascrivi = true,
+            "--senza-metadati" => metadati = false,
             "--lato" => lato = Some(valore()? as u32),
             "--qualita" => qualita = valore()?.clamp(1.0, 100.0) as u8,
             "--temperatura" => regolazioni.temperatura = valore()?,
@@ -106,6 +107,7 @@ fn esporta(sorgente: &str, dest: &str, opzioni: &[&str]) -> Result<(), Errore> {
         lato_lungo: lato,
         protetti: &[Path::new(sorgente)],
         sovrascrivi,
+        metadati: metadati.then_some(Path::new(sorgente)),
     };
     immagine::esporta(&img, Path::new(dest), &uscita, &AtomicBool::new(false))
 }
