@@ -4,8 +4,10 @@
 use std::fmt;
 
 pub mod colore;
+pub mod composizione;
 pub mod gpu;
 pub mod immagine;
+pub mod livelli;
 pub mod regolazioni;
 pub mod sidecar;
 pub mod toni;
@@ -38,6 +40,8 @@ pub struct Motore {
     pub adattatore: wgpu::AdapterInfo,
     /// La pipeline di `sviluppa`: compilarla costa, si fa una volta.
     sviluppo: std::sync::OnceLock<wgpu::ComputePipeline>,
+    /// La pipeline di `compone` (composizione dei livelli).
+    composizione: std::sync::OnceLock<wgpu::ComputePipeline>,
 }
 
 const SHADER: &str = "
@@ -74,6 +78,7 @@ impl Motore {
             device,
             queue,
             sviluppo: Default::default(),
+            composizione: Default::default(),
         })
     }
 
