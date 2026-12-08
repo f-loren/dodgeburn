@@ -10,6 +10,7 @@ license.workspace = true
 dodgeburn-motore = { path = "../dodgeburn-motore" }
 slint.workspace = true
 png.workspace = true
+rfd = "0.18"
 
 [build-dependencies]
 slint-build.workspace = true

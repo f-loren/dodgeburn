@@ -60,6 +60,7 @@ jobs:
         shell: bash
         run: |
           ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- crates/dodgeburn-app/demo/hero.jpg --dimensione 1000x760 --stato "Modifiche non salvate" --cattura cattura-stretta-${{ matrix.nome }}.png
+          ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- crates/dodgeburn-app/demo/hero.jpg --dimensione 800x700 --cassetto --cattura cattura-cassetto-${{ matrix.nome }}.png
           ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- crates/dodgeburn-app/demo/hero.jpg --senza-pannelli --cattura cattura-senza-pannelli-${{ matrix.nome }}.png
       - name: Cartella con la striscia di miniature vere
         shell: bash

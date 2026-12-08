@@ -1,9 +1,10 @@
 //! Finestra di Dodgeburn. Schermata 01 (Regola).
-//! `dodgeburn-app [cartella|foto] [--imposta Nome=valore,...] [--cattura file.png]`: con una cartella (o una
+//! `dodgeburn-app [cartella|foto] [--imposta Nome=valore,...] [--cattura file.png] [--dimensione LxA] [--cassetto]`: con una cartella (o una
 //! foto, che apre la sua cartella) la striscia mostra le foto e si può passare dall'una all'altra; i cursori
 //! partono dalla ricetta nel file XMP accanto (o dai valori di partenza), la foto si sviluppa sulla GPU a ogni
 //! modifica e la ricetta si salva nell'XMP due secondi dopo. Senza argomenti la schermata resta quella
-//! d'esempio. `--cattura` salva la finestra quando la foto è arrivata ed esce (prove automatiche).
+//! d'esempio. Dal dialogo di sistema (pulsante nel pannello Livelli, Cmd/Ctrl+O) si apre un'altra cartella.
+//! `--cattura` salva la finestra quando la foto è arrivata ed esce (prove automatiche).
 
 mod cartella;
 mod dati;
@@ -19,10 +20,10 @@ use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::sidecar::{self, Esito, Ricetta};
 use slint::{ComponentHandle, Model, VecModel};
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use sviluppo::{Lavoratore, Sviluppo};
 
@@ -86,6 +87,18 @@ fn apri_foto(percorso: PathBuf, motore: Arc<Motore>, puo_salvare: bool) -> Apert
     Ok((apertura, avviso))
 }
 
+/// Le foto della cartella aperta e il filo che ne fa le miniature.
+struct Raccolta {
+    foto: Vec<PathBuf>,
+    /// Quante caselle della striscia hanno già avuto la loro miniatura (o hanno rinunciato).
+    fatte: Arc<AtomicUsize>,
+    /// Acceso quando la cartella viene sostituita: il filo smette e non tocca più la striscia.
+    ferma: Arc<AtomicBool>,
+}
+
+/// Una cartella nuova, pronta a sostituire quella aperta: l'elenco, la prima foto con il suo avviso e il motore.
+type Nuova = (Elenco, Apertura, Option<&'static str>, Arc<Motore>);
+
 /// La foto che si sta modificando.
 struct Corrente {
     lavoratore: Option<Rc<Lavoratore>>,
@@ -109,11 +122,15 @@ struct Sessione {
     voluta: Cell<Option<usize>>,
     /// lo stato di salvataggio da rimettere se la richiesta si annulla
     stato_prima: RefCell<slint::SharedString>,
-    motore: Option<Arc<Motore>>,
-    foto: Vec<PathBuf>,
+    /// manca finché non si apre una cartella
+    motore: RefCell<Option<Arc<Motore>>>,
     puo_salvare: bool,
-    /// Quante caselle della striscia hanno già avuto la loro miniatura (o hanno rinunciato).
-    miniature: Arc<AtomicUsize>,
+    raccolta: RefCell<Raccolta>,
+    /// la cartella che si sta aprendo su un thread
+    cartella_in_arrivo: RefCell<Option<Receiver<Result<Nuova, String>>>>,
+    attesa_cartella: slint::Timer,
+    /// il dialogo di sistema è aperto: Cmd/Ctrl+O di nuovo non ne apre un secondo
+    dialogo: Cell<bool>,
 }
 
 impl Sessione {
@@ -143,33 +160,18 @@ impl Sessione {
         ui.set_luce(modelli[1].clone().into());
         ui.set_colore(modelli[2].clone().into());
 
-        let (foto, indice) = match &elenco {
-            Some(e) => (e.foto.clone(), e.corrente),
-            None => (Vec::new(), 0),
-        };
-        let miniature = Arc::new(AtomicUsize::new(0));
-        match &elenco {
-            Some(e) => {
-                ui.set_striscia(Rc::new(VecModel::from(striscia_vuota(e))).into());
-                ui.set_cartella(
-                    e.cartella
-                        .file_name()
-                        .map_or_else(
-                            || e.cartella.display().to_string(),
-                            |n| n.to_string_lossy().into_owned(),
-                        )
-                        .into(),
-                );
-                ui.set_cartella_dettaglio(format!("{} foto", e.foto.len()).into());
-                // niente dati d'esempio: ISO, focale, diaframma e tempo arrivano con la foto (`installa`)
-                ui.set_iso(Default::default());
-                ui.set_focale(Default::default());
-                ui.set_diaframma(Default::default());
-                ui.set_tempo(Default::default());
-                carica_miniature(ui.as_weak(), e.foto.clone(), miniature.clone());
+        let indice = elenco.as_ref().map_or(0, |e| e.corrente);
+        let raccolta = match &elenco {
+            Some(e) => mostra_cartella(ui, e),
+            None => {
+                ui.set_striscia(Rc::new(VecModel::from(dati::striscia())).into());
+                Raccolta {
+                    foto: Vec::new(),
+                    fatte: Arc::new(AtomicUsize::new(0)),
+                    ferma: Arc::new(AtomicBool::new(false)),
+                }
             }
-            None => ui.set_striscia(Rc::new(VecModel::from(dati::striscia())).into()),
-        }
+        };
         let s = Rc::new(Self {
             ui: ui.as_weak(),
             modelli,
@@ -185,15 +187,19 @@ impl Sessione {
             attesa: slint::Timer::default(),
             voluta: Cell::new(None),
             stato_prima: RefCell::new(Default::default()),
-            motore,
-            foto,
+            motore: RefCell::new(motore),
             puo_salvare,
-            miniature,
+            raccolta: RefCell::new(raccolta),
+            cartella_in_arrivo: RefCell::new(None),
+            attesa_cartella: slint::Timer::default(),
+            dialogo: Cell::new(false),
         });
         let dentro = s.clone();
         ui.on_modifica(move |blocco, i, v| dentro.modifica(blocco as usize, i as usize, v));
         let dentro = s.clone();
         ui.on_apri_foto(move |i| dentro.apri_indice(i as usize));
+        let dentro = s.clone();
+        ui.on_scegli_cartella(move || dentro.scegli_cartella());
         if let Some((a, avviso)) = aperta {
             s.installa(a, avviso);
         }
@@ -263,8 +269,10 @@ impl Sessione {
     }
 
     fn fermo(&self) -> bool {
+        let r = self.raccolta.borrow();
         self.in_arrivo.borrow().is_none()
-            && self.miniature.load(Ordering::Relaxed) >= self.foto.len()
+            && self.cartella_in_arrivo.borrow().is_none()
+            && r.fatte.load(Ordering::Relaxed) >= r.foto.len()
             && self
                 .corrente
                 .borrow()
@@ -299,11 +307,15 @@ impl Sessione {
         }
     }
 
+    fn ricetta(&self) -> Ricetta {
+        Ricetta {
+            regolazioni: sviluppo::regolazioni(&*self.modelli),
+        }
+    }
+
     /// Scrive la ricetta di `percorso` con i valori dei cursori, in secondo piano o subito.
     fn scrivi(&self, percorso: PathBuf, in_secondo_piano: bool) {
-        let ricetta = Ricetta {
-            regolazioni: sviluppo::regolazioni(&*self.modelli),
-        };
+        let ricetta = self.ricetta();
         let indice = self.corrente.borrow().indice;
         let finestra = self.ui.clone();
         let fatto = move |esito: Result<(), dodgeburn_motore::Errore>| {
@@ -338,7 +350,7 @@ impl Sessione {
     /// Il clic su una miniatura. La decodifica va su un thread e la finestra resta viva; se ne fa una sola alla volta
     /// e si ricorda solo l'ultima richiesta (`voluta`). Un clic sulla foto corrente annulla la richiesta.
     fn apri_indice(self: &Rc<Self>, i: usize) {
-        if i >= self.foto.len() || self.motore.is_none() {
+        if i >= self.raccolta.borrow().foto.len() || self.motore.borrow().is_none() {
             return;
         }
         if i == self.corrente.borrow().indice {
@@ -370,11 +382,11 @@ impl Sessione {
     }
 
     fn avvia_apertura(self: &Rc<Self>, i: usize) {
-        let Some(motore) = self.motore.clone() else {
+        let Some(motore) = self.motore.borrow().clone() else {
             return;
         };
         let (invia, ricevi) = std::sync::mpsc::channel();
-        let (percorso, puo_salvare) = (self.foto[i].clone(), self.puo_salvare);
+        let (percorso, puo_salvare) = (self.raccolta.borrow().foto[i].clone(), self.puo_salvare);
         std::thread::spawn(move || {
             let _ = invia.send(apri_foto(percorso, motore, puo_salvare));
         });
@@ -435,6 +447,166 @@ impl Sessione {
     }
 }
 
+impl Sessione {
+    /// Il dialogo di sistema per scegliere la cartella; la scelta si apre con `apri_cartella`.
+    fn scegli_cartella(self: &Rc<Self>) {
+        if self.dialogo.replace(true) {
+            return;
+        }
+        // si parte dalla cartella aperta, così la prossima è spesso a due passi
+        let da = self
+            .raccolta
+            .borrow()
+            .foto
+            .first()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        let dentro = self.clone();
+        let avviato = slint::spawn_local(async move {
+            let mut d = rfd::AsyncFileDialog::new().set_title("Apri una cartella");
+            if let Some(da) = da {
+                d = d.set_directory(da);
+            }
+            let scelta = d.pick_folder().await;
+            dentro.dialogo.set(false);
+            if let Some(c) = scelta {
+                dentro.apri_cartella(c.path().to_path_buf());
+            }
+        });
+        if avviato.is_err() {
+            self.dialogo.set(false);
+        }
+    }
+
+    /// Apre `percorso` (cartella o foto): elenco e prima foto su un thread, la finestra resta viva. Una richiesta
+    /// nuova prende il posto di quella ancora in corso.
+    fn apri_cartella(self: &Rc<Self>, percorso: PathBuf) {
+        let (motore, puo_salvare) = (self.motore.borrow().clone(), self.puo_salvare);
+        let (invia, ricevi) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = invia.send(apri_nuova_cartella(&percorso, motore, puo_salvare));
+        });
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_stato_salvataggio("Apro la cartella…".into());
+        }
+        *self.cartella_in_arrivo.borrow_mut() = Some(ricevi);
+        let dentro = self.clone();
+        self.attesa_cartella.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(20),
+            move || dentro.cartella_arrivata(),
+        );
+    }
+
+    fn cartella_arrivata(self: &Rc<Self>) {
+        let esito = {
+            let attesa = self.cartella_in_arrivo.borrow();
+            let Some(ricevi) = attesa.as_ref() else {
+                return self.attesa_cartella.stop();
+            };
+            match ricevi.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Ok(e) => e,
+                Err(_) => Err("il thread di apertura si è fermato".to_string()),
+            }
+        };
+        self.attesa_cartella.stop();
+        *self.cartella_in_arrivo.borrow_mut() = None;
+        match esito {
+            Ok(nuova) => self.sostituisci(nuova),
+            Err(e) => {
+                eprintln!("errore: {e}");
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.set_stato_salvataggio("Cartella non apribile".into());
+                }
+            }
+        }
+    }
+
+    /// Mette la cartella nuova al posto di quella aperta: prima la ricetta della foto lasciata, poi la striscia, poi la foto.
+    fn sostituisci(self: &Rc<Self>, (e, a, avviso, motore): Nuova) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        if self.salvataggio.running() {
+            self.salvataggio.stop();
+            // subito e senza `scrivi`: il suo aggiornamento della striscia arriverebbe sulla striscia nuova
+            let lasciata = self.corrente.borrow().percorso.clone();
+            if let Some(p) = lasciata
+                && let Err(err) = sidecar::salva(&p, &self.ricetta())
+            {
+                eprintln!("errore: ricetta non salvata: {err}");
+            }
+        }
+        // la foto che si stava aprendo e le miniature della cartella lasciata non servono più
+        self.voluta.set(None);
+        *self.in_arrivo.borrow_mut() = None;
+        self.attesa.stop();
+        self.raccolta.borrow().ferma.store(true, Ordering::Relaxed);
+        *self.motore.borrow_mut() = Some(motore);
+        *self.raccolta.borrow_mut() = mostra_cartella(&ui, &e);
+        self.corrente.borrow_mut().indice = e.corrente;
+        self.installa(a, avviso);
+    }
+}
+
+/// Elenco della cartella e prima foto che si apre (quella scelta, poi le altre se è rotta). Serve il motore: se la
+/// finestra è partita senza cartella si crea qui.
+fn apri_nuova_cartella(
+    percorso: &Path,
+    motore: Option<Arc<Motore>>,
+    puo_salvare: bool,
+) -> Result<Nuova, String> {
+    let mut elenco = cartella::apri(percorso)?;
+    let motore = match motore {
+        Some(m) => m,
+        None => Sviluppo::motore().map_err(|e| e.to_string())?,
+    };
+    let n = elenco.foto.len();
+    let mut ultimo = String::new();
+    for k in 0..n {
+        let i = (elenco.corrente + k) % n;
+        match apri_foto(elenco.foto[i].clone(), motore.clone(), puo_salvare) {
+            Ok((a, avviso)) => {
+                elenco.corrente = i;
+                return Ok((elenco, a, avviso, motore));
+            }
+            Err(e) => ultimo = e, // una foto rotta non chiude la cartella
+        }
+    }
+    Err(ultimo)
+}
+
+/// Riempie la striscia e il pannello con la cartella e ne avvia le miniature.
+fn mostra_cartella(ui: &Finestra, e: &Elenco) -> Raccolta {
+    ui.set_striscia(Rc::new(VecModel::from(striscia_vuota(e))).into());
+    ui.set_cartella(
+        e.cartella
+            .file_name()
+            .map_or_else(
+                || e.cartella.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
+            .into(),
+    );
+    ui.set_cartella_dettaglio(format!("{} foto", e.foto.len()).into());
+    // niente dati d'esempio: ISO, focale, diaframma e tempo arrivano con la foto (`installa`)
+    ui.set_iso(Default::default());
+    ui.set_focale(Default::default());
+    ui.set_diaframma(Default::default());
+    ui.set_tempo(Default::default());
+    let r = Raccolta {
+        foto: e.foto.clone(),
+        fatte: Arc::new(AtomicUsize::new(0)),
+        ferma: Arc::new(AtomicBool::new(false)),
+    };
+    carica_miniature(
+        ui.as_weak(),
+        e.foto.clone(),
+        r.fatte.clone(),
+        r.ferma.clone(),
+    );
+    r
+}
+
 /// Le caselle della striscia, con il nome e il segno delle foto già modificate; le miniature arrivano dopo.
 fn striscia_vuota(e: &Elenco) -> Vec<Fotogramma> {
     e.foto
@@ -454,15 +626,26 @@ fn striscia_vuota(e: &Elenco) -> Vec<Fotogramma> {
 }
 
 /// Le miniature si fanno una dopo l'altra su un thread, e ognuna entra nella striscia appena è pronta.
-fn carica_miniature(finestra: slint::Weak<Finestra>, foto: Vec<PathBuf>, fatte: Arc<AtomicUsize>) {
+fn carica_miniature(
+    finestra: slint::Weak<Finestra>,
+    foto: Vec<PathBuf>,
+    fatte: Arc<AtomicUsize>,
+    ferma: Arc<AtomicBool>,
+) {
     std::thread::spawn(move || {
         for (i, p) in foto.iter().enumerate() {
+            if ferma.load(Ordering::Relaxed) {
+                return; // la cartella è stata sostituita
+            }
             let buf = immagine::miniatura(p, 270, 180).ok().map(|(l, a, rgb)| {
                 slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(&rgb, l, a)
             });
-            let fatte = fatte.clone();
+            let (fatte, ferma) = (fatte.clone(), ferma.clone());
             if finestra
                 .upgrade_in_event_loop(move |ui| {
+                    if ferma.load(Ordering::Relaxed) {
+                        return; // la striscia ora è di un'altra cartella
+                    }
                     let m = ui.get_striscia();
                     if let (Some(buf), Some(mut f)) = (buf, m.row_data(i)) {
                         f.miniatura = slint::Image::from_rgb8(buf);
@@ -514,6 +697,8 @@ fn main() {
                 misura = (l.parse().expect("larghezza"), a.parse().expect("altezza"));
             }
             "--senza-pannelli" => ui.set_alterna(true),
+            // per le catture: il cassetto dei Livelli aperto (conta solo sotto 1100 px)
+            "--cassetto" => ui.set_cassetto_aperto(true),
             // per le catture: la riga sotto il nome del file
             "--stato" => ui.set_stato_salvataggio(args.next().unwrap_or_default().into()),
             "--imposta" => {
@@ -777,6 +962,241 @@ mod prove {
         attendi(&s);
         assert_eq!(ui.get_nome_file(), "a.jpg");
         assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
+    }
+
+    fn attendi_cartella(s: &Rc<Sessione>) {
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while s.cartella_in_arrivo.borrow().is_some() {
+            assert!(std::time::Instant::now() < limite, "la cartella non arriva");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            s.cartella_arrivata();
+        }
+    }
+
+    fn cartella_di_prova(nome: &str, file: &[&str]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("dodgeburn-app-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg");
+        for f in file {
+            std::fs::copy(demo, d.join(f)).unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn aprire_un_altra_cartella_sostituisce_striscia_e_foto_e_salva_la_ricetta_lasciata() {
+        let (da, a) = (
+            cartella_di_prova("da", &["a.jpg", "b.jpg"]),
+            cartella_di_prova("a", &["x.jpg", "y.jpg", "z.jpg"]),
+        );
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(da.join("a.jpg"), motore.clone(), true).unwrap();
+        let s = Sessione::nuova(
+            &ui,
+            Some(aperta),
+            cartella::apri(&da).ok(),
+            Some(motore),
+            true,
+        );
+        ui.show().unwrap();
+        let vecchia = s.raccolta.borrow().ferma.clone();
+        imposta(&ui, &s.modelli, "Esposizione", 0.5); // si muove un cursore e si cambia cartella prima dei due secondi
+
+        s.apri_cartella(a.clone());
+        assert_eq!(ui.get_stato_salvataggio(), "Apro la cartella…");
+        attendi_cartella(&s);
+        assert!(
+            vecchia.load(Ordering::Relaxed),
+            "il filo delle miniature vecchie va fermato"
+        );
+        assert_eq!(ui.get_nome_file(), "x.jpg");
+        assert_eq!(ui.get_cartella_dettaglio(), "3 foto");
+        assert_eq!(ui.get_striscia().row_count(), 3);
+        assert_eq!(
+            ui.get_cartella().to_string(),
+            a.file_name().unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            valore(&s, "Esposizione"),
+            0.0,
+            "i cursori ripartono dalla foto nuova"
+        );
+        assert!(!s.salvataggio.running());
+        // la ricetta della foto lasciata è stata scritta subito, e non ha toccato la striscia nuova
+        let r = sidecar::apri(&da.join("a.jpg")).unwrap();
+        assert!(matches!(r, Esito::Letta(r) if r.regolazioni.esposizione == 0.5));
+        assert!(ui.get_striscia().iter().all(|f| !f.modificata));
+        // dopo il cambio si naviga nella cartella nuova
+        ui.invoke_apri_foto(2);
+        attendi(&s);
+        assert_eq!(ui.get_nome_file(), "z.jpg");
+    }
+
+    #[test]
+    fn una_cartella_senza_foto_non_toglie_quella_aperta() {
+        let (da, vuota) = (
+            cartella_di_prova("tiene", &["a.jpg"]),
+            cartella_di_prova("vuota", &[]),
+        );
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(da.join("a.jpg"), motore.clone(), false).unwrap();
+        let s = Sessione::nuova(
+            &ui,
+            Some(aperta),
+            cartella::apri(&da).ok(),
+            Some(motore),
+            false,
+        );
+        ui.show().unwrap();
+        s.apri_cartella(vuota);
+        attendi_cartella(&s);
+        assert_eq!(ui.get_stato_salvataggio(), "Cartella non apribile");
+        assert_eq!(ui.get_nome_file(), "a.jpg");
+        assert_eq!(ui.get_striscia().row_count(), 1);
+    }
+
+    #[test]
+    fn da_una_finestra_senza_cartella_se_ne_apre_una_e_il_motore_si_crea() {
+        let d = cartella_di_prova("dalla-demo", &["a.jpg", "b.jpg"]);
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let s = Sessione::nuova(&ui, None, None, None, false); // schermata d'esempio: niente motore
+        ui.show().unwrap();
+        assert!(s.motore.borrow().is_none());
+        s.apri_cartella(d);
+        attendi_cartella(&s);
+        assert_eq!(ui.get_nome_file(), "a.jpg");
+        assert!(s.motore.borrow().is_some());
+        ui.invoke_apri_foto(1);
+        attendi(&s);
+        assert_eq!(ui.get_nome_file(), "b.jpg");
+    }
+
+    #[test]
+    fn ctrl_o_apre_il_dialogo_della_cartella() {
+        use slint::platform::{Key, WindowEvent};
+        let ui = nuova();
+        let chiamate = Rc::new(Cell::new(0));
+        let c = chiamate.clone();
+        ui.on_scegli_cartella(move || c.set(c.get() + 1));
+        let tasto = |t: slint::SharedString, giu: bool| {
+            let e = if giu {
+                WindowEvent::KeyPressed { text: t }
+            } else {
+                WindowEvent::KeyReleased { text: t }
+            };
+            ui.window().dispatch_event(e);
+        };
+        tasto("o".into(), true); // senza Ctrl non fa niente
+        tasto("o".into(), false);
+        assert_eq!(chiamate.get(), 0);
+        tasto(Key::Control.into(), true);
+        tasto("o".into(), true);
+        tasto("o".into(), false);
+        tasto(Key::Control.into(), false);
+        assert_eq!(chiamate.get(), 1);
+    }
+
+    #[test]
+    fn sotto_1100_px_livelli_e_un_cassetto_che_si_apre_dalla_barra() {
+        use i_slint_backend_testing::mock_elapsed_time;
+        use slint::LogicalSize;
+        use slint::platform::{Key, WindowEvent};
+        let ui = nuova();
+        // dove sta il pannello: None se non si vede
+        let x_livelli = |ui: &Finestra| {
+            ElementHandle::find_by_accessible_label(ui, "Livelli")
+                .next()
+                .map(|e| e.absolute_position().x)
+                .filter(|x| *x >= 0.0)
+        };
+        let bottone =
+            |ui: &Finestra| ElementHandle::find_by_accessible_label(ui, "Mostra i livelli").next();
+
+        ui.window().set_size(LogicalSize::new(1200.0, 760.0));
+        mock_elapsed_time(std::time::Duration::from_millis(300));
+        assert_eq!(
+            x_livelli(&ui),
+            Some(8.0),
+            "sopra 1100 px il pannello sta fisso a sinistra"
+        );
+        assert!(
+            bottone(&ui).is_none(),
+            "e il pulsante della barra non serve"
+        );
+
+        for larghezza in [1099.0, 1000.0, 800.0] {
+            ui.window().set_size(LogicalSize::new(larghezza, 760.0));
+            mock_elapsed_time(std::time::Duration::from_millis(300));
+            assert_eq!(
+                x_livelli(&ui),
+                None,
+                "a {larghezza} px il cassetto è chiuso"
+            );
+            bottone(&ui)
+                .unwrap_or_else(|| panic!("a {larghezza} px manca il pulsante"))
+                .invoke_accessible_default_action();
+            mock_elapsed_time(std::time::Duration::from_millis(300));
+            assert!(ui.get_cassetto_aperto());
+            assert_eq!(
+                x_livelli(&ui),
+                Some(8.0),
+                "a {larghezza} px il cassetto è aperto"
+            );
+            // Esc lo chiude
+            let esc: slint::SharedString = Key::Escape.into();
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: esc.clone() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: esc });
+            mock_elapsed_time(std::time::Duration::from_millis(300));
+            assert!(!ui.get_cassetto_aperto());
+            assert_eq!(x_livelli(&ui), None);
+        }
+
+        // un clic sulla foto lo chiude, il pulsante lo apre e lo richiude
+        ui.window().set_size(LogicalSize::new(1000.0, 760.0));
+        bottone(&ui).unwrap().invoke_accessible_default_action();
+        assert!(ui.get_cassetto_aperto());
+        bottone(&ui).unwrap().invoke_accessible_default_action();
+        assert!(!ui.get_cassetto_aperto());
+        bottone(&ui).unwrap().invoke_accessible_default_action();
+        let fuori = slint::LogicalPosition::new(700.0, 400.0);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: fuori });
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: fuori,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: fuori,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        assert!(
+            !ui.get_cassetto_aperto(),
+            "un clic fuori dal cassetto lo chiude"
+        );
+
+        // allargando la finestra il cassetto aperto non resta in memoria
+        bottone(&ui).unwrap().invoke_accessible_default_action();
+        ui.window().set_size(LogicalSize::new(1200.0, 760.0));
+        mock_elapsed_time(std::time::Duration::from_millis(1)); // i `changed` girano al giro dopo
+        assert!(!ui.get_cassetto_aperto());
+        ui.window().set_size(LogicalSize::new(1000.0, 760.0));
+        mock_elapsed_time(std::time::Duration::from_millis(300));
+        assert_eq!(x_livelli(&ui), None);
+
+        // Tab nasconde tutto, anche il cassetto
+        bottone(&ui).unwrap().invoke_accessible_default_action();
+        premi_tab(&ui);
+        mock_elapsed_time(std::time::Duration::from_millis(300));
+        assert_eq!(x_livelli(&ui), None);
+        assert!(bottone(&ui).is_none());
     }
 
     #[test]
