@@ -2,7 +2,8 @@
 //! giro, sotto un riquadro dritto che si sposta e si ridimensiona dalle maniglie. Qui sta la parte che decide:
 //! la geometria dei trascinamenti (tutta in pixel della foto non ritagliata, come il motore) e il collegamento
 //! fra lo stato del motore (`Ritaglio`) e le proprietà di `Ritagliatore` in `ui/ritaglia.slint`.
-//! Il ritaglio applicato non si salva ancora accanto alla foto e non entra nella cronologia: arrivano dopo.
+//! Il ritaglio applicato (con «Fine», o lasciando lo strumento) entra nella cronologia dell'annulla e si salva
+//! nel file accanto alla foto; mentre lo strumento è aperto il riquadro non è ancora né l'uno né l'altro.
 
 use crate::formato::formatta;
 use crate::{Finestra, Parametro, Ritagliatore, Sessione};
@@ -184,6 +185,11 @@ impl Stato {
         }
     }
 
+    /// Lo strumento Ritaglia è aperto.
+    pub fn aperto(&self) -> bool {
+        self.in_modifica.is_some()
+    }
+
     /// Pixel dell'anteprima per ogni pixel della foto.
     fn scala(&self) -> f32 {
         self.anteprima.0 as f32 / self.originale.0.max(1) as f32
@@ -204,9 +210,16 @@ fn parametro_angolo(gradi: f32) -> Parametro {
 }
 
 impl Sessione {
-    /// Una foto nuova: niente ritaglio, strumento chiuso. `anteprima` è la copia ridotta che si vede in finestra.
-    pub fn ritaglio_nuova_foto(&self, originale: (u32, u32), anteprima: (u32, u32)) {
+    /// Una foto nuova, con il ritaglio che aveva (se ne aveva) e lo strumento chiuso. `anteprima` è la copia
+    /// ridotta che si vede in finestra.
+    pub fn ritaglio_nuova_foto(
+        &self,
+        originale: (u32, u32),
+        anteprima: (u32, u32),
+        applicato: Option<Ritaglio>,
+    ) {
         *self.ritaglio.borrow_mut() = Stato {
+            applicato,
             originale,
             anteprima,
             ..Default::default()
@@ -219,6 +232,7 @@ impl Sessione {
     /// Cambia lo strumento: aprendo Ritaglia parte dal ritaglio applicato (o dalla foto intera) e la finestra
     /// mostra la foto intera; lasciandolo, quello che si è fatto diventa il ritaglio della foto.
     pub fn strumento_scelto(self: &Rc<Self>, strumento: i32) {
+        let mut chiude = false;
         {
             let mut st = self.ritaglio.borrow_mut();
             let (l, a) = st.originale;
@@ -227,12 +241,16 @@ impl Sessione {
             } else if strumento != 1 && st.in_modifica.is_some() {
                 let r = st.in_modifica.take().unwrap();
                 st.applicato = (!r.e_intero(l, a)).then_some(r);
+                chiude = true;
             } else {
                 return;
             }
         }
         self.ritaglio_aggiorna();
         self.mostra();
+        if chiude {
+            self.registra(None);
+        }
     }
 
     /// Porta in finestra il riquadro, l'angolo, il rapporto e le misure.

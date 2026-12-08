@@ -11,6 +11,7 @@
 //! shortcut: la foto passa da una texture f32 a quattro canali, al più 8192 pixel per lato (come i livelli); da
 //! cambiare con le piastrelle. Il campionamento è bilineare, senza filtro per le riduzioni forti.
 
+use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
 
 use crate::immagine::Immagine;
@@ -19,14 +20,14 @@ use crate::{Errore, Motore, errore};
 /// L'angolo si limita a ±45°: oltre, conviene un quarto di giro.
 pub const ANGOLO_MAX: f32 = 45.0;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Rapporto {
     Libero,
     /// larghezza / altezza del rettangolo, maggiore di zero (3:2 = 1,5)
     Fisso(f32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ritaglio {
     /// centro del rettangolo, in pixel della foto non ritagliata
     pub cx: f32,
@@ -104,6 +105,19 @@ impl Ritaglio {
     }
 
     /// Vero se i quattro angoli stanno dentro la foto (con una tolleranza di mezzo pixel).
+    /// Un ritaglio che il motore può applicare a una foto `l`×`a`: numeri finiti, lati di almeno un pixel, angolo
+    /// nei limiti, quarti da 0 a 3, rapporto positivo e tutto dentro la foto. Serve per quello che si legge da un file.
+    pub fn valido(&self, l: u32, a: u32) -> bool {
+        let numeri = [self.cx, self.cy, self.larghezza, self.altezza, self.angolo];
+        numeri.iter().all(|v| v.is_finite())
+            && self.larghezza >= 1.0
+            && self.altezza >= 1.0
+            && self.angolo.abs() <= ANGOLO_MAX
+            && self.quarti < 4
+            && !matches!(self.rapporto, Rapporto::Fisso(x) if !(x.is_finite() && x > 0.0))
+            && self.dentro(l, a)
+    }
+
     pub fn dentro(&self, l: u32, a: u32) -> bool {
         let (ex, ey) = self.semiestensione();
         ex <= self.cx + 0.5

@@ -211,6 +211,8 @@ export component Finestra inherits Window {
     callback modifica(/* blocco */ int, /* indice */ int, /* valore */ float);
     // Il dialogo di sistema per scegliere la cartella da aprire (anche Cmd/Ctrl+O).
     callback scegli-cartella();
+    callback annulla();
+    callback ripeti();
     // Sotto 1100 px Livelli è un cassetto che si apre dalla barra e si chiude con Esc o un clic fuori.
     in-out property <bool> cassetto-aperto: false;
 
@@ -251,6 +253,11 @@ export component Finestra inherits Window {
             if e.text == Key.Escape && root.cassetto { root.cassetto-aperto = false; return accept; }
             // Cmd su Mac, Ctrl altrove (Slint li chiama entrambi `control`)
             if e.modifiers.control && e.text.to-lowercase() == "o" { root.scegli-cartella(); return accept; }
+            if e.modifiers.control && e.text.to-lowercase() == "z" {
+                if e.modifiers.shift { root.ripeti(); } else { root.annulla(); }
+                return accept;
+            }
+            if e.modifiers.control && e.text.to-lowercase() == "y" { root.ripeti(); return accept; }
             reject
         }
 
@@ -403,8 +410,8 @@ export component Finestra inherits Window {
                 scelta <=> root.strumento;
             }
             Rectangle { }
-            PulsanteIcona { icona: @image-url("../assets/icone/undo-2.svg"); nome: "Annulla"; y: (parent.height - self.height) / 2; }
-            PulsanteIcona { icona: @image-url("../assets/icone/redo-2.svg"); nome: "Ripeti"; y: (parent.height - self.height) / 2; }
+            PulsanteIcona { icona: @image-url("../assets/icone/undo-2.svg"); nome: "Annulla"; y: (parent.height - self.height) / 2; premuto => { root.annulla(); } }
+            PulsanteIcona { icona: @image-url("../assets/icone/redo-2.svg"); nome: "Ripeti"; y: (parent.height - self.height) / 2; premuto => { root.ripeti(); } }
             if !root.barra-media: Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
             if !root.barra-media: PulsanteIcona { icona: @image-url("../assets/icone/columns-2.svg"); nome: "Mostra originale"; y: (parent.height - self.height) / 2; }
             if !root.barra-media: Rectangle {

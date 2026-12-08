@@ -18,9 +18,10 @@
 //! la misura sul Mac (24 MP) dirà che pesa.
 
 use crate::colore::{Rgb, rec2020_a_oklab};
+use serde::{Deserialize, Serialize};
 
 /// Come una sottomaschera entra nella somma delle precedenti.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operazione {
     /// unione: `m + v − m·v`
     Somma,
@@ -29,7 +30,7 @@ pub enum Operazione {
 }
 
 /// Una pennellata: la linea spezzata dei punti, con la punta che si ripete lungo di essa.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tratto {
     pub punti: Vec<(f32, f32)>,
     /// raggio della punta, in unità del lato lungo
@@ -42,7 +43,7 @@ pub struct Tratto {
     pub gomma: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Forma {
     Pennello(Vec<Tratto>),
     /// 1 in `inizio`, 0 in `fine`, in mezzo scende in linea retta; prima e dopo resta 1 e 0
@@ -74,7 +75,7 @@ pub enum Forma {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Parte {
     pub forma: Forma,
     pub operazione: Operazione,
@@ -84,7 +85,7 @@ pub struct Parte {
 
 /// Le parti si combinano nell'ordine, partendo da una maschera vuota (0). Un livello senza maschera
 /// (`Livello::maschera == None`) vale 1 dappertutto; una maschera senza parti vale 0.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Maschera {
     pub parti: Vec<Parte>,
     /// scambia dentro e fuori del risultato: «tutto tranne questo»
