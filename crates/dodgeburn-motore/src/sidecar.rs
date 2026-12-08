@@ -2,11 +2,19 @@
 //! suo spazio dei nomi; se il file esiste già (darktable, per esempio) si aggiorna solo quel blocco e il resto
 //! resta com'è. Regole: scrittura su temporaneo + fsync + rename; un file illeggibile non si riscrive mai, si
 //! rinomina in copia con data e ora; un file di una versione più nuova non si riscrive.
-//! shortcut: la ricetta ha solo le regolazioni; livelli, maschere e l'impronta dei file pesanti arrivano con loro.
+//! La ricetta ha le regolazioni (una proprietà per cursore), il ritaglio e i livelli con le maschere (ognuno un
+//! testo JSON in una proprietà: `Ritaglio`, `Livelli`). Versione 2 dal ritaglio e dai livelli in poi.
+//! shortcut: dei livelli si salvano solo quelli di regolazione, con le loro maschere in ogni forma; quelli di pixel,
+//! le pennellate pesanti e l'impronta dei file pesanti (SPEC §3.7, cartella `foto.NEF.dodgeburn/`) arrivano con
+//! l'importazione di immagini; fino ad allora un livello di pixel non entra nel file.
 
 use crate::immagine::nome_temporaneo;
+use crate::livelli::{Contenuto, Fusione, Livello};
+use crate::maschere::Maschera;
 use crate::regolazioni::Regolazioni;
+use crate::ritaglio::Ritaglio;
 use crate::{Errore, errore};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,12 +22,62 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use xmp_toolkit::{XmpMeta, XmpValue};
 
 /// Versione del formato della ricetta scritta da questa versione dell'app.
-pub const VERSIONE: i32 = 1;
+pub const VERSIONE: i32 = 2;
 const NS: &str = "https://github.com/f-loren/dodgeburn/ns/1.0/";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ricetta {
     pub regolazioni: Regolazioni,
+    /// `None` è la foto intera
+    pub ritaglio: Option<Ritaglio>,
+    /// dal basso in alto, sopra la foto
+    pub livelli: Vec<Livello>,
+}
+
+/// Un livello di regolazione come sta nel file.
+#[derive(Serialize, Deserialize)]
+struct LivelloSalvato {
+    nome: String,
+    visibile: bool,
+    opacita: f32,
+    fusione: Fusione,
+    regolazioni: Regolazioni,
+    maschera: Option<Maschera>,
+}
+
+fn livelli_in_testo(livelli: &[Livello]) -> Result<String, Errore> {
+    let salvati: Vec<_> = livelli
+        .iter()
+        .filter_map(|l| match &l.contenuto {
+            Contenuto::Regolazione(r) => Some(LivelloSalvato {
+                nome: l.nome.clone(),
+                visibile: l.visibile,
+                opacita: l.opacita,
+                fusione: l.fusione,
+                regolazioni: *r,
+                maschera: l.maschera.clone(),
+            }),
+            Contenuto::Pixel(_) => None,
+        })
+        .collect();
+    serde_json::to_string(&salvati).map_err(errore)
+}
+
+fn livelli_da_testo(testo: &str) -> Option<Vec<Livello>> {
+    let salvati: Vec<LivelloSalvato> = serde_json::from_str(testo).ok()?;
+    Some(
+        salvati
+            .into_iter()
+            .map(|s| Livello {
+                nome: s.nome,
+                visibile: s.visibile,
+                opacita: s.opacita,
+                fusione: s.fusione,
+                contenuto: Contenuto::Regolazione(s.regolazioni),
+                maschera: s.maschera,
+            })
+            .collect(),
+    )
 }
 
 /// Che cosa c'era accanto alla foto.
@@ -86,6 +144,19 @@ fn analizza(testo: &str) -> Letto {
                 Ok(x) if x.is_finite() => *campo = x,
                 _ => return Letto::Illeggibile,
             }
+        }
+    }
+    // un testo che c'è ma non si legge rende illeggibile la ricetta, come un numero sbagliato
+    if let Some(v) = meta.property(NS, "Ritaglio") {
+        match serde_json::from_str(&v.value) {
+            Ok(r) => ricetta.ritaglio = Some(r),
+            Err(_) => return Letto::Illeggibile,
+        }
+    }
+    if let Some(v) = meta.property(NS, "Livelli") {
+        match livelli_da_testo(&v.value) {
+            Some(l) => ricetta.livelli = l,
+            None => return Letto::Illeggibile,
         }
     }
     Letto::Blocco { versione, ricetta }
@@ -203,6 +274,11 @@ pub fn salva(foto: &Path, ricetta: &Ricetta) -> Result<(), Errore> {
     };
     XmpMeta::register_namespace(NS, "dodgeburn").map_err(errore)?;
     let mut r = ricetta.regolazioni;
+    let livelli = livelli_in_testo(&ricetta.livelli)?;
+    let ritaglio = ricetta
+        .ritaglio
+        .map(|r| serde_json::to_string(&r).map_err(errore))
+        .transpose()?;
     let scrivi = |meta: &mut XmpMeta, nome: &str, v: String| {
         meta.set_property(NS, nome, &XmpValue::new(v))
             .map_err(errore)
@@ -210,6 +286,13 @@ pub fn salva(foto: &Path, ricetta: &Ricetta) -> Result<(), Errore> {
     scrivi(&mut meta, "Versione", VERSIONE.to_string())?;
     for (nome, v) in campi(&mut r) {
         scrivi(&mut meta, nome, v.to_string())?;
+    }
+    // una proprietà che non serve più si toglie, o resterebbe quella di prima
+    for (nome, testo) in [("Ritaglio", ritaglio), ("Livelli", Some(livelli))] {
+        match testo.filter(|t| t != "[]") {
+            Some(t) => scrivi(&mut meta, nome, t)?,
+            None => meta.delete_property(NS, nome).map_err(errore)?,
+        }
     }
     let testo = meta.to_string();
 
@@ -231,6 +314,11 @@ pub fn salva(foto: &Path, ricetta: &Ricetta) -> Result<(), Errore> {
 #[cfg(test)]
 mod prove {
     use super::*;
+    use crate::immagine::Immagine;
+    use crate::livelli::Pixel;
+    use crate::maschere::{Forma, Operazione, Parte, Tratto};
+    use crate::ritaglio::Rapporto;
+    use std::sync::Arc;
 
     fn cartella(nome: &str) -> PathBuf {
         let d =
@@ -249,7 +337,109 @@ mod prove {
                 luminosita: -7.25,
                 ..Regolazioni::default()
             },
+            ..Ricetta::default()
         }
+    }
+
+    fn parte(forma: Forma, operazione: Operazione, inverti: bool) -> Parte {
+        Parte {
+            forma,
+            operazione,
+            inverti,
+        }
+    }
+
+    /// Una maschera con ogni forma, ogni operazione e numeri che in decimale non sono tondi.
+    fn maschera_completa() -> Maschera {
+        Maschera {
+            parti: vec![
+                parte(
+                    Forma::Pennello(vec![
+                        Tratto {
+                            punti: vec![(0.1, 0.2), (0.333_333_34, 0.5), (0.9, 0.123_456_79)],
+                            raggio: 0.05,
+                            morbidezza: 0.7,
+                            flusso: 0.35,
+                            gomma: false,
+                        },
+                        Tratto {
+                            punti: vec![(0.2, 0.2)],
+                            raggio: 0.01,
+                            morbidezza: 0.0,
+                            flusso: 1.0,
+                            gomma: true,
+                        },
+                    ]),
+                    Operazione::Somma,
+                    false,
+                ),
+                parte(
+                    Forma::Lineare {
+                        inizio: (0.0, 0.1),
+                        fine: (0.0, 0.9),
+                    },
+                    Operazione::Sottrai,
+                    true,
+                ),
+                parte(
+                    Forma::Radiale {
+                        centro: (0.5, 0.4),
+                        raggio: (0.3, 0.2),
+                        rotazione: 33.5,
+                        morbidezza: 0.25,
+                    },
+                    Operazione::Somma,
+                    false,
+                ),
+                parte(
+                    Forma::Luminanza {
+                        da: 0.2,
+                        a: 0.8,
+                        morbidezza: 0.05,
+                    },
+                    Operazione::Somma,
+                    true,
+                ),
+                parte(
+                    Forma::Colore {
+                        centro: [0.12, 0.34, 0.056],
+                        tolleranza: 0.07,
+                        morbidezza: 0.02,
+                    },
+                    Operazione::Sottrai,
+                    false,
+                ),
+            ],
+            inverti: true,
+        }
+    }
+
+    fn con_tutto() -> Ricetta {
+        let mut r = ricetta();
+        r.ritaglio = Some(Ritaglio {
+            cx: 1500.5,
+            cy: 998.25,
+            larghezza: 2400.0,
+            altezza: 1600.0,
+            angolo: -1.8,
+            quarti: 1,
+            rapporto: Rapporto::Fisso(1.5),
+        });
+        let mut l = Livello::nuovo(
+            "Occhi \"più chiari\" & <vivi>",
+            Contenuto::Regolazione(Regolazioni {
+                esposizione: 0.4,
+                ..Regolazioni::default()
+            }),
+        );
+        l.opacita = 0.65;
+        l.fusione = Fusione::Sovrapponi;
+        l.maschera = Some(maschera_completa());
+        let mut nascosto = Livello::nuovo("senza maschera", Contenuto::Regolazione(r.regolazioni));
+        nascosto.visibile = false;
+        nascosto.maschera = Some(Maschera::default());
+        r.livelli = vec![l, nascosto];
+        r
     }
 
     #[test]
@@ -273,6 +463,81 @@ mod prove {
         assert_eq!(apri(&foto).unwrap(), Esito::Letta(ricetta()));
         // nessun temporaneo rimasto
         assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn ritaglio_livelli_e_maschere_di_ogni_forma_tornano_identici() {
+        let d = cartella("tutto");
+        let foto = d.join("IMG.NEF");
+        salva(&foto, &con_tutto()).unwrap();
+        assert_eq!(apri(&foto).unwrap(), Esito::Letta(con_tutto()));
+    }
+
+    #[test]
+    fn quello_che_non_serve_piu_si_toglie_dal_file() {
+        let d = cartella("toglie");
+        let foto = d.join("IMG.NEF");
+        salva(&foto, &con_tutto()).unwrap();
+        salva(&foto, &ricetta()).unwrap();
+        let testo = fs::read_to_string(percorso(&foto)).unwrap();
+        assert!(
+            !testo.contains("Ritaglio") && !testo.contains("Livelli"),
+            "{testo}"
+        );
+        assert_eq!(apri(&foto).unwrap(), Esito::Letta(ricetta()));
+    }
+
+    #[test]
+    fn un_livello_di_pixel_non_entra_nel_file_e_gli_altri_si() {
+        let d = cartella("pixel");
+        let foto = d.join("IMG.NEF");
+        let mut r = con_tutto();
+        let img = Arc::new(Immagine {
+            larghezza: 1,
+            altezza: 1,
+            rgb: vec![0.5; 3],
+            avviso: None,
+            vista: Default::default(),
+            bianco: None,
+        });
+        let p = Pixel {
+            immagine: img,
+            centro: (0.5, 0.5),
+            scala: 1.0,
+            rotazione: 0.0,
+        };
+        let sopra = Livello::nuovo("importata", Contenuto::Pixel(p));
+        r.livelli.insert(1, sopra);
+        salva(&foto, &r).unwrap();
+        let Esito::Letta(letta) = apri(&foto).unwrap() else {
+            panic!("doveva leggersi")
+        };
+        assert_eq!(letta.livelli, con_tutto().livelli);
+    }
+
+    #[test]
+    fn un_ritaglio_o_dei_livelli_che_non_si_leggono_rendono_illeggibile_la_ricetta() {
+        for (da, a) in [
+            ("\"quarti\":1", "\"quarti\":\"uno\""),
+            ("\"visibile\":true", "\"visibile\":3"),
+        ] {
+            let d = cartella("testo");
+            let foto = d.join("IMG.NEF");
+            salva(&foto, &con_tutto()).unwrap();
+            let t = fs::read_to_string(percorso(&foto)).unwrap();
+            let t = t
+                .replace(&da.replace('"', "&quot;"), &a.replace('"', "&quot;"))
+                .replace(da, a);
+            assert!(
+                t.contains(a) || t.contains(&a.replace('"', "&quot;")),
+                "{t}"
+            );
+            fs::write(percorso(&foto), t).unwrap();
+            assert!(
+                matches!(apri(&foto).unwrap(), Esito::Illeggibile { .. }),
+                "{da}"
+            );
+        }
     }
 
     #[test]
@@ -336,8 +601,8 @@ mod prove {
         salva(&foto, &ricetta()).unwrap();
         let t = fs::read_to_string(percorso(&foto)).unwrap();
         let t = t
-            .replace("<dodgeburn:Versione>1<", "<dodgeburn:Versione>9<")
-            .replace("dodgeburn:Versione=\"1\"", "dodgeburn:Versione=\"9\"");
+            .replace("<dodgeburn:Versione>2<", "<dodgeburn:Versione>9<")
+            .replace("dodgeburn:Versione=\"2\"", "dodgeburn:Versione=\"9\"");
         assert!(
             t.contains("Versione>9<") || t.contains("Versione=\"9\""),
             "{t}"

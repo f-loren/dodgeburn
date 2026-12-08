@@ -44,6 +44,13 @@ pub struct Immagine {
     pub bianco: Option<Bianco>,
 }
 
+/// Solo la misura: i pixel riempirebbero un messaggio d'errore.
+impl std::fmt::Debug for Immagine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Immagine {}×{}", self.larghezza, self.altezza)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Formato {
     /// qualità da 1 a 100

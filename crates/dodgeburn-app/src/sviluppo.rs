@@ -66,8 +66,10 @@ impl Sviluppo {
     }
 
     /// La foto con le regolazioni date, ritagliata e raddrizzata se c'è un `ritaglio` (in pixel della foto non
-    /// ridotta), a 8 bit per la finestra, con il suo istogramma (contato sulla GPU).
-    /// shortcut: l'istogramma è quello della foto intera, non della parte ritagliata.
+    /// ridotta), a 8 bit per la finestra, con il suo istogramma (contato sulla GPU; di una foto ritagliata, sulla
+    /// CPU: lo sviluppo lo conta prima del ritaglio).
+    /// shortcut: sulla CPU l'istogramma di una foto ritagliata costa qualche decina di millisecondi sull'anteprima
+    /// da 1600 px; da portare sulla GPU (contatori dopo `ritaglia`) se la misura sul Mac lo chiede.
     pub fn pixel(
         &self,
         r: &Regolazioni,
@@ -110,6 +112,11 @@ impl Sviluppo {
             let f = l as f32 / self.originale.0 as f32;
             sviluppata = self.motore.ritaglia(&sviluppata, &t.in_scala(f))?;
         }
+        let istogramma = if ritaglio.is_some() {
+            Istogramma::da_pixel(&sviluppata.rgb)
+        } else {
+            istogramma
+        };
         let (l, a) = (sviluppata.larghezza, sviluppata.altezza);
         Ok(Sviluppata {
             pixel: SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
@@ -333,7 +340,10 @@ mod prove {
         let (w, h) = r.in_scala(f).dimensioni();
         assert_eq!((v.pixel.width(), v.pixel.height()), (w, h));
         assert!(w.abs_diff(h) <= 1, "{w}×{h}: un quadrato");
-        assert_eq!(v.istogramma.canali[0].len(), 256);
+        // l'istogramma conta i pixel della parte ritagliata, non quelli della foto intera
+        let conta = |h: &Istogramma| h.canali[0].iter().sum::<u32>() as usize;
+        assert_eq!(conta(&v.istogramma), (w * h) as usize);
+        assert_eq!(conta(&intera.istogramma), (pl * pa) as usize);
     }
 
     #[test]

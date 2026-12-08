@@ -11,9 +11,10 @@
 
 use crate::colore::*;
 use crate::toni::{self, Analisi};
+use serde::{Deserialize, Serialize};
 
 /// Valori dei cursori. Tutti a zero = nessun effetto.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Regolazioni {
     /// da −100 (fredda) a +100 (calda)
     pub temperatura: f32,

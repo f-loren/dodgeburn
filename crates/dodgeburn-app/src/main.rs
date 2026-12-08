@@ -15,12 +15,15 @@ mod sviluppo;
 
 use cartella::Elenco;
 use dodgeburn_motore::Motore;
+use dodgeburn_motore::cronologia::Cronologia;
 use dodgeburn_motore::exif::{self, Scatto};
 use dodgeburn_motore::immagine;
+use dodgeburn_motore::livelli::Livello as LivelloMotore;
 use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::sidecar::{self, Esito, Ricetta};
 use slint::{ComponentHandle, Model, VecModel};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -42,7 +45,8 @@ type Aperta = Result<(Apertura, Option<&'static str>), String>;
 struct Apertura {
     sviluppo: Sviluppo,
     percorso: PathBuf,
-    iniziale: Regolazioni,
+    /// da cui si parte: regolazioni, ritaglio e livelli letti accanto alla foto
+    iniziale: Ricetta,
     /// ISO, focale, diaframma e tempo letti dagli EXIF
     scatto: Scatto,
     /// false per una ricetta di una versione più nuova, per una cartella illeggibile e per le catture
@@ -55,10 +59,10 @@ fn apri_foto(percorso: PathBuf, motore: Arc<Motore>, puo_salvare: bool) -> Apert
     let sviluppo =
         Sviluppo::apri(&percorso, motore).map_err(|e| format!("{}: {e}", percorso.display()))?;
     let (iniziale, salva, avviso) = match sidecar::apri(&percorso) {
-        Ok(Esito::Nuovo) => (Regolazioni::default(), true, None),
-        Ok(Esito::Letta(r)) => (r.regolazioni, true, None),
+        Ok(Esito::Nuovo) => (Ricetta::default(), true, None),
+        Ok(Esito::Letta(r)) => (r, true, None),
         Ok(Esito::PiuNuova(r)) => (
-            r.regolazioni,
+            r,
             false,
             Some("Ricetta di una versione più nuova: sola lettura"),
         ),
@@ -68,14 +72,14 @@ fn apri_foto(percorso: PathBuf, motore: Arc<Motore>, puo_salvare: bool) -> Apert
                 copia.display()
             );
             (
-                Regolazioni::default(),
+                Ricetta::default(),
                 true,
                 Some("File accanto illeggibile, conservato in copia"),
             )
         }
         Err(e) => {
             eprintln!("errore: {e}");
-            (Regolazioni::default(), false, Some("Modifiche non salvate"))
+            (Ricetta::default(), false, Some("Modifiche non salvate"))
         }
     };
     let apertura = Apertura {
@@ -136,6 +140,11 @@ struct Sessione {
     dialogo: Cell<bool>,
     /// il ritaglio della foto corrente (lo strumento Ritaglia)
     ritaglio: RefCell<ritaglia::Stato>,
+    /// i livelli della foto corrente, dal basso in alto: si leggono e si riscrivono accanto alla foto, ma finché
+    /// l'interfaccia dei livelli non c'è nessuno li cambia, e la foto in finestra non li mostra
+    livelli: RefCell<Vec<LivelloMotore>>,
+    /// l'annulla di ogni foto aperta in questa sessione: tornando su una foto si ritrova la sua cronologia
+    cronologie: RefCell<HashMap<PathBuf, Cronologia<Ricetta>>>,
 }
 
 impl Sessione {
@@ -200,6 +209,8 @@ impl Sessione {
             attesa_cartella: slint::Timer::default(),
             dialogo: Cell::new(false),
             ritaglio: Default::default(),
+            livelli: Default::default(),
+            cronologie: Default::default(),
         });
         ritaglia::collega(ui, &s);
         // senza foto vera lo strumento lavora sull'immagine d'esempio
@@ -207,6 +218,7 @@ impl Sessione {
         s.ritaglio_nuova_foto(
             (dimensioni.width, dimensioni.height),
             (dimensioni.width, dimensioni.height),
+            None,
         );
         let dentro = s.clone();
         ui.on_modifica(move |blocco, i, v| dentro.modifica(blocco as usize, i as usize, v));
@@ -214,6 +226,10 @@ impl Sessione {
         ui.on_apri_foto(move |i| dentro.apri_indice(i as usize));
         let dentro = s.clone();
         ui.on_scegli_cartella(move || dentro.scegli_cartella());
+        let dentro = s.clone();
+        ui.on_annulla(move || dentro.annulla());
+        let dentro = s.clone();
+        ui.on_ripeti(move || dentro.ripeti());
         if let Some((a, avviso)) = aperta {
             s.installa(a, avviso);
         }
@@ -223,24 +239,7 @@ impl Sessione {
     /// Mette la foto aperta al posto della precedente: cursori dalla sua ricetta, nuovo sviluppo.
     fn installa(self: &Rc<Self>, a: Apertura, avviso: Option<&'static str>) {
         let centro = a.sviluppo.centro();
-        for m in self.modelli.iter() {
-            for i in 0..m.row_count() {
-                let mut p = m.row_data(i).unwrap();
-                p.valore = sviluppo::valore_cursore(centro, &a.iniziale, &p.etichetta)
-                    .clamp(p.minimo, p.massimo);
-                if p.etichetta == "Temperatura" {
-                    p.predefinito = centro;
-                }
-                m.set_row_data(i, p);
-            }
-        }
-        for (blocco, m) in self.modelli.iter().enumerate() {
-            for i in 0..m.row_count() {
-                let mut p = m.row_data(i).unwrap();
-                p.testo = p.testo(&self.formati[blocco][i]);
-                m.set_row_data(i, p);
-            }
-        }
+        self.metti_cursori(centro, &a.iniziale.regolazioni, true);
         let Some(ui) = self.ui.upgrade() else { return };
         ui.set_nome_file(
             a.percorso
@@ -256,17 +255,50 @@ impl Sessione {
         ui.set_diaframma(s.etichetta_diaframma().unwrap_or_default().into());
         ui.set_tempo(s.etichetta_tempo().unwrap_or_default().into());
         let (originale, anteprima) = a.sviluppo.dimensioni();
-        self.ritaglio_nuova_foto(originale, anteprima);
+        // un ritaglio che non sta nella foto (cambiata dopo, o file di un'altra) si lascia
+        let ritaglio = a
+            .iniziale
+            .ritaglio
+            .filter(|r| r.valido(originale.0, originale.1));
+        self.ritaglio_nuova_foto(originale, anteprima, ritaglio);
+        *self.livelli.borrow_mut() = a.iniziale.livelli;
         let lavoratore = Rc::new(avvia_lavoratore(a.sviluppo, ui.as_weak()));
         {
             let mut c = self.corrente.borrow_mut();
             c.lavoratore = Some(lavoratore);
-            c.percorso = Some(a.percorso);
+            c.percorso = Some(a.percorso.clone());
             c.salva = a.salva;
             c.centro = centro;
         }
+        // lo stato di partenza si legge dai cursori (i kelvin vanno e vengono): una cronologia di prima vale
+        // solo se finisce dov'è la foto adesso
+        let partenza = self.ricetta();
+        let mut cronologie = self.cronologie.borrow_mut();
+        if cronologie
+            .get(&a.percorso)
+            .is_none_or(|c| *c.corrente() != partenza)
+        {
+            cronologie.insert(a.percorso, Cronologia::nuova(partenza));
+        }
+        drop(cronologie);
         self.segna_selezionata();
         self.mostra();
+    }
+
+    /// Porta i cursori ai valori di `r`; con `centro_nuovo` la Temperatura cambia anche il suo centro (foto nuova).
+    fn metti_cursori(&self, centro: f32, r: &Regolazioni, centro_nuovo: bool) {
+        for (blocco, m) in self.modelli.iter().enumerate() {
+            for i in 0..m.row_count() {
+                let mut p = m.row_data(i).unwrap();
+                p.valore =
+                    sviluppo::valore_cursore(centro, r, &p.etichetta).clamp(p.minimo, p.massimo);
+                if centro_nuovo && p.etichetta == "Temperatura" {
+                    p.predefinito = centro;
+                }
+                p.testo = p.testo(&self.formati[blocco][i]);
+                m.set_row_data(i, p);
+            }
+        }
     }
 
     /// Sulla striscia è evidenziata la foto corrente.
@@ -308,8 +340,30 @@ impl Sessione {
         let mut p = self.modelli[blocco].row_data(i).unwrap();
         p.valore = v.clamp(p.minimo, p.massimo);
         p.testo = p.testo(&self.formati[blocco][i]);
+        let gesto = p.etichetta.clone();
         self.modelli[blocco].set_row_data(i, p);
         self.mostra();
+        self.registra(Some(&gesto));
+    }
+
+    /// Dopo una modifica: la mette nella cronologia (se è davvero un cambiamento) e fa partire il salvataggio.
+    /// `gesto` unisce i movimenti ravvicinati dello stesso cursore in un passo solo.
+    fn registra(self: &Rc<Self>, gesto: Option<&str>) {
+        let nuova = self.ricetta();
+        let percorso = self.corrente.borrow().percorso.clone();
+        let cambiata = percorso.is_some_and(|p| {
+            self.cronologie
+                .borrow_mut()
+                .get_mut(&p)
+                .is_some_and(|c| c.registra(nuova, gesto, std::time::Instant::now()))
+        });
+        if cambiata {
+            self.programma_salvataggio();
+        }
+    }
+
+    /// Riparte a ogni modifica: si salva due secondi dopo l'ultima, in secondo piano.
+    fn programma_salvataggio(self: &Rc<Self>) {
         let (salva, percorso) = {
             let c = self.corrente.borrow();
             (c.salva, c.percorso.clone())
@@ -318,7 +372,6 @@ impl Sessione {
             if let Some(ui) = self.ui.upgrade() {
                 ui.set_stato_salvataggio("Modifiche non salvate".into());
             }
-            // riparte a ogni modifica: si salva due secondi dopo l'ultima, in secondo piano
             let dentro = self.clone();
             self.salvataggio.start(
                 slint::TimerMode::SingleShot,
@@ -330,10 +383,54 @@ impl Sessione {
         }
     }
 
+    /// Tutto quello che si salva accanto alla foto: cursori, ritaglio applicato e livelli.
     fn ricetta(&self) -> Ricetta {
         Ricetta {
             regolazioni: sviluppo::regolazioni(self.corrente.borrow().centro, &*self.modelli),
+            ritaglio: self.ritaglio.borrow().applicato,
+            livelli: self.livelli.borrow().clone(),
         }
+    }
+
+    fn annulla(self: &Rc<Self>) {
+        self.torna(|c| c.annulla().cloned());
+    }
+
+    fn ripeti(self: &Rc<Self>) {
+        self.torna(|c| c.ripeti().cloned());
+    }
+
+    /// Porta la foto allo stato che `passo` prende dalla cronologia. Con lo strumento Ritaglia aperto non fa nulla:
+    /// il riquadro che si sta tirando entra nella cronologia solo con «Fine».
+    fn torna(self: &Rc<Self>, passo: impl FnOnce(&mut Cronologia<Ricetta>) -> Option<Ricetta>) {
+        let Some(percorso) = self.corrente.borrow().percorso.clone() else {
+            return;
+        };
+        if self.ritaglio.borrow().aperto() {
+            return;
+        }
+        let Some(r) = self
+            .cronologie
+            .borrow_mut()
+            .get_mut(&percorso)
+            .and_then(passo)
+        else {
+            return;
+        };
+        let centro = self.corrente.borrow().centro;
+        self.metti_cursori(centro, &r.regolazioni, false);
+        self.ritaglio.borrow_mut().applicato = r.ritaglio;
+        *self.livelli.borrow_mut() = r.livelli;
+        self.mostra();
+        self.programma_salvataggio();
+    }
+
+    /// Cambia i livelli della foto come un'azione dell'utente: va nella cronologia e nel file. L'interfaccia dei
+    /// livelli passerà di qui.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn cambia_livelli(self: &Rc<Self>, f: impl FnOnce(&mut Vec<LivelloMotore>)) {
+        f(&mut self.livelli.borrow_mut());
+        self.registra(None);
     }
 
     /// Scrive la ricetta di `percorso` con i valori dei cursori, in secondo piano o subito.
@@ -810,6 +907,7 @@ fn main() {
 #[cfg(all(test, debug_assertions))]
 mod prove {
     use super::*;
+    use dodgeburn_motore::ritaglio::{Rapporto, Ritaglio};
     use i_slint_backend_testing::{ElementHandle, init_no_event_loop};
 
     fn nuova() -> Finestra {
@@ -991,6 +1089,284 @@ mod prove {
         attendi(&s);
         assert_eq!(ui.get_nome_file(), "a.jpg");
         assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
+    }
+
+    /// Un livello di regolazione con una maschera di luminanza e una di colore (le forme più nuove).
+    fn livello_di_prova() -> LivelloMotore {
+        use dodgeburn_motore::livelli::Contenuto;
+        use dodgeburn_motore::maschere::{Forma, Maschera, Operazione, Parte};
+        let mut l = LivelloMotore::nuovo(
+            "Occhi",
+            Contenuto::Regolazione(Regolazioni {
+                esposizione: 0.4,
+                ..Regolazioni::default()
+            }),
+        );
+        l.opacita = 0.8;
+        l.maschera = Some(Maschera {
+            parti: vec![
+                Parte {
+                    forma: Forma::Luminanza {
+                        da: 0.2,
+                        a: 0.7,
+                        morbidezza: 0.05,
+                    },
+                    operazione: Operazione::Somma,
+                    inverti: false,
+                },
+                Parte {
+                    forma: Forma::Colore {
+                        centro: [0.2, 0.1, 0.05],
+                        tolleranza: 0.05,
+                        morbidezza: 0.01,
+                    },
+                    operazione: Operazione::Sottrai,
+                    inverti: true,
+                },
+            ],
+            inverti: false,
+        });
+        l
+    }
+
+    fn con_tasti(ui: &Finestra, control: bool, maiusc: bool, lettera: &str) {
+        use slint::platform::{Key, WindowEvent};
+        let premi = |t: slint::SharedString| {
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+            t
+        };
+        let rilascia = |t: slint::SharedString| {
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: t })
+        };
+        let c = control.then(|| premi(Key::Control.into()));
+        let m = maiusc.then(|| premi(Key::Shift.into()));
+        let l = premi(lettera.into());
+        rilascia(l);
+        m.map(rilascia);
+        c.map(rilascia);
+    }
+
+    #[test]
+    fn ritaglio_e_livelli_si_salvano_e_tornano_cambiando_foto() {
+        let d = cartella_di_prova("ritaglio-livelli", &["a.jpg", "b.jpg"]);
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(d.join("a.jpg"), motore.clone(), true).unwrap();
+        let s = Sessione::nuova(
+            &ui,
+            Some(aperta),
+            cartella::apri(&d).ok(),
+            Some(motore),
+            true,
+        );
+        ui.show().unwrap();
+        ritaglia::da_riga(&ui, &s, "Angolo=2,Rapporto=5,Quarti=1,Fine=1");
+        s.cambia_livelli(|l| l.push(livello_di_prova()));
+        imposta(&ui, &s.modelli, "Ombre", 30.0);
+        let voluta = s.ricetta();
+        assert!(voluta.ritaglio.is_some() && voluta.livelli.len() == 1);
+        assert!(
+            s.salvataggio.running(),
+            "la modifica programma il salvataggio"
+        );
+
+        ui.invoke_apri_foto(1); // cambiando foto la ricetta si scrive
+        attendi(&s);
+        assert_eq!(ui.get_nome_file(), "b.jpg");
+        assert_eq!(s.ricetta(), Ricetta::default(), "b non ha niente");
+        assert!(s.ritaglio.borrow().da_mostrare().is_none() && s.livelli.borrow().is_empty());
+
+        ui.invoke_apri_foto(0);
+        attendi(&s);
+        assert_eq!(ui.get_nome_file(), "a.jpg");
+        assert_eq!(
+            s.ricetta(),
+            voluta,
+            "ritaglio, livelli e maschere tornano com'erano"
+        );
+        assert_eq!(s.ritaglio.borrow().da_mostrare(), voluta.ritaglio);
+        // la cronologia di a è rimasta: si annulla anche dopo il cambio foto
+        s.annulla();
+        assert_eq!(valore(&s, "Ombre"), 0.0);
+        s.annulla();
+        assert!(s.livelli.borrow().is_empty());
+        s.annulla();
+        assert!(s.ritaglio.borrow().applicato.is_none());
+        // e quello che si è annullato è anche nel file
+        s.scrivi(d.join("a.jpg"), false);
+        assert_eq!(
+            sidecar::apri(&d.join("a.jpg")).unwrap(),
+            Esito::Letta(Ricetta::default())
+        );
+    }
+
+    #[test]
+    fn un_ritaglio_che_non_si_puo_applicare_si_lascia() {
+        let d = cartella_di_prova("ritaglio-storto", &["a.jpg"]);
+        let foto = d.join("a.jpg");
+        let motore = Sviluppo::motore().unwrap();
+        let (l, a) = Sviluppo::apri(&foto, motore.clone())
+            .unwrap()
+            .dimensioni()
+            .0;
+        init_no_event_loop();
+        let buono = Ritaglio::massimo(l, a, 2.0, Rapporto::Libero);
+        for (storto, accettato) in [
+            (buono, true),
+            (Ritaglio { quarti: 9, ..buono }, false),
+            (
+                Ritaglio {
+                    larghezza: 0.0,
+                    ..buono
+                },
+                false,
+            ),
+            (
+                Ritaglio {
+                    angolo: 80.0,
+                    ..buono
+                },
+                false,
+            ),
+            (
+                Ritaglio {
+                    cx: l as f32 * 3.0,
+                    ..buono
+                },
+                false,
+            ),
+            (
+                Ritaglio {
+                    rapporto: Rapporto::Fisso(0.0),
+                    ..buono
+                },
+                false,
+            ),
+        ] {
+            let r = Ricetta {
+                ritaglio: Some(storto),
+                ..Ricetta::default()
+            };
+            sidecar::salva(&foto, &r).unwrap();
+            let ui = Finestra::new().unwrap();
+            let aperta = apri_foto(foto.clone(), motore.clone(), false).unwrap();
+            let s = Sessione::nuova(&ui, Some(aperta), None, Some(motore.clone()), false);
+            assert_eq!(
+                s.ritaglio.borrow().applicato.is_some(),
+                accettato,
+                "{storto:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn annulla_e_ripeti_coprono_cursori_ritaglio_e_livelli() {
+        let d = cartella_di_prova("annulla-tutto", &["a.jpg"]);
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(d.join("a.jpg"), motore.clone(), false).unwrap();
+        let s = Sessione::nuova(
+            &ui,
+            Some(aperta),
+            cartella::apri(&d).ok(),
+            Some(motore),
+            false,
+        );
+        ui.show().unwrap();
+        let (vuota, mut dopo) = (s.ricetta(), Vec::new());
+
+        // un trascinamento (più movimenti dello stesso cursore) è un passo solo
+        for v in [0.1, 0.3, 0.5] {
+            imposta(&ui, &s.modelli, "Esposizione", v);
+        }
+        dopo.push(s.ricetta());
+        ritaglia::da_riga(&ui, &s, "Angolo=-1.5,Rapporto=4,Fine=1");
+        dopo.push(s.ricetta());
+        s.cambia_livelli(|l| l.push(livello_di_prova()));
+        dopo.push(s.ricetta());
+        s.cambia_livelli(|l| l[0].visibile = false);
+        dopo.push(s.ricetta());
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        assert!(dopo.windows(2).all(|w| w[0] != w[1]));
+
+        // lo strumento Ritaglia aperto: il riquadro non è un passo e annulla aspetta «Fine»
+        ui.set_strumento(1);
+        s.strumento_scelto(1);
+        s.annulla();
+        assert_eq!(
+            s.ricetta(),
+            dopo[3],
+            "con lo strumento aperto non succede nulla"
+        );
+        ui.set_strumento(0);
+        s.strumento_scelto(0);
+        assert_eq!(s.ricetta(), dopo[3], "chiuso senza cambiare non è un passo");
+
+        for passo in [&dopo[2], &dopo[1], &dopo[0], &vuota] {
+            s.annulla();
+            assert_eq!(&s.ricetta(), passo);
+        }
+        assert_eq!(valore(&s, "Esposizione"), 0.0);
+        s.annulla(); // più indietro non si va
+        assert_eq!(s.ricetta(), vuota);
+        for passo in &dopo {
+            s.ripeti();
+            assert_eq!(&s.ricetta(), passo);
+        }
+        s.ripeti();
+        assert_eq!(s.ricetta(), dopo[3]);
+        assert_eq!(s.ritaglio.borrow().da_mostrare(), dopo[3].ritaglio);
+
+        // una modifica dopo un annulla butta quello che si poteva ripetere
+        s.annulla();
+        imposta(&ui, &s.modelli, "Ombre", 20.0);
+        s.ripeti();
+        assert_eq!(valore(&s, "Ombre"), 20.0);
+        assert_eq!(s.ricetta().livelli.len(), 1);
+        assert!(
+            s.ricetta().livelli[0].visibile,
+            "la ripetizione di prima è persa"
+        );
+    }
+
+    #[test]
+    fn i_tasti_e_i_pulsanti_annullano_e_ripetono() {
+        let d = cartella_di_prova("annulla-tasti", &["a.jpg"]);
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(d.join("a.jpg"), motore.clone(), false).unwrap();
+        let s = Sessione::nuova(
+            &ui,
+            Some(aperta),
+            cartella::apri(&d).ok(),
+            Some(motore),
+            false,
+        );
+        ui.show().unwrap();
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        con_tasti(&ui, true, false, "z");
+        assert_eq!(valore(&s, "Esposizione"), 0.0);
+        con_tasti(&ui, true, true, "z");
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        con_tasti(&ui, true, false, "z");
+        con_tasti(&ui, true, false, "y");
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        // i pulsanti della barra
+        ElementHandle::find_by_accessible_label(&ui, "Annulla")
+            .next()
+            .unwrap()
+            .invoke_accessible_default_action();
+        assert_eq!(valore(&s, "Esposizione"), 0.0);
+        ElementHandle::find_by_accessible_label(&ui, "Ripeti")
+            .next()
+            .unwrap()
+            .invoke_accessible_default_action();
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
     }
 
     fn attendi_cartella(s: &Rc<Sessione>) {

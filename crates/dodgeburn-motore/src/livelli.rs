@@ -12,9 +12,10 @@ use crate::immagine::Immagine;
 use crate::maschere::Maschera;
 use crate::regolazioni::Regolazioni;
 use crate::toni::{Analisi, analizza};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Fusione {
     #[default]
     Normale,
@@ -35,12 +36,21 @@ impl Fusione {
 
 /// Un'immagine importata, messa nel documento con il centro in `centro` (pixel del documento), ingrandita di
 /// `scala` e ruotata di `rotazione` gradi in senso orario. Fuori dai suoi bordi è trasparente.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Pixel {
     pub immagine: Arc<Immagine>,
     pub centro: (f32, f32),
     pub scala: f32,
     pub rotazione: f32,
+}
+
+/// Due livelli di pixel sono uguali se hanno la stessa immagine (lo stesso `Arc`, non pixel per pixel) e lo stesso posto.
+impl PartialEq for Pixel {
+    fn eq(&self, altro: &Self) -> bool {
+        Arc::ptr_eq(&self.immagine, &altro.immagine)
+            && (self.centro, self.scala, self.rotazione)
+                == (altro.centro, altro.scala, altro.rotazione)
+    }
 }
 
 impl Pixel {
@@ -109,14 +119,14 @@ impl Pixel {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Contenuto {
     /// I blocchi Luce e Colore di §3.2, applicati a ciò che sta sotto.
     Regolazione(Regolazioni),
     Pixel(Pixel),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Livello {
     pub nome: String,
     pub visibile: bool,

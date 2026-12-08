@@ -6,6 +6,7 @@ use std::fmt;
 pub mod bianco;
 pub mod colore;
 pub mod composizione;
+pub mod cronologia;
 pub mod exif;
 pub mod gpu;
 pub mod immagine;
