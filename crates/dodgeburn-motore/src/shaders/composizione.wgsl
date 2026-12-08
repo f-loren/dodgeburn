@@ -9,10 +9,12 @@ struct Strato {
     larghezza_l: u32, // dimensioni dell'immagine del livello di pixel
     altezza_l: u32,
     a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, // dal pixel del documento a quello dell'immagine
+    con_maschera: u32,
 }
 
 @group(1) @binding(0) var<storage, read> s: Strato;
 @group(1) @binding(1) var immagine_l: texture_2d<f32>;
+@group(1) @binding(2) var<storage, read> maschera_l: array<f32>; // la banda, un valore per pixel; un solo valore se manca
 
 fn liv_canale(modo: u32, cb: f32, cs: f32) -> f32 {
     switch modo {
@@ -82,6 +84,7 @@ fn compone(@builtin(global_invocation_id) id: vec3u) {
             alfa = 0.0;
         }
     }
+    if s.con_maschera != 0u { alfa = alfa * maschera_l[id.y * p.larghezza + id.x]; }
     let r = cb * (1.0 - alfa) + alfa * liv_fondi(s.fusione, cb, cs);
     uscita[i] = r.x;
     uscita[i + 1u] = r.y;

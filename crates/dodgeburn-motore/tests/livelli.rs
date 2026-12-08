@@ -4,6 +4,7 @@
 use dodgeburn_motore::colore::{D65_XYZ, REC2020_A_XYZ, Rgb, per};
 use dodgeburn_motore::immagine::Immagine;
 use dodgeburn_motore::livelli::{Contenuto, Documento, Fusione, Livello, Pixel};
+use dodgeburn_motore::maschere::{Forma, Maschera, Operazione, Parte, Tratto};
 use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::{Motore, software_da_ambiente};
 use std::sync::Arc;
@@ -317,4 +318,116 @@ fn l2_ogni_fusione_e_uguale_alla_formula_di_w3c() {
         // un livello su 65 535
         assert!(peggiore <= 1.0 / 65535.0, "{modo:?}: scarto {peggiore}");
     }
+}
+
+/// Tre maschere diverse, una per livello: pennello con gomma, sfumatura lineare meno un'ellisse, ellisse invertita.
+fn con_maschere(mut d: Documento) -> Documento {
+    let parte = |forma, operazione| Parte {
+        forma,
+        operazione,
+        inverti: false,
+    };
+    let tratto = |punti: &[(f32, f32)], gomma| Tratto {
+        punti: punti.to_vec(),
+        raggio: 0.12,
+        morbidezza: 0.5,
+        flusso: 0.7,
+        gomma,
+    };
+    let ellisse = Forma::Radiale {
+        centro: (0.5, 0.4),
+        raggio: (0.3, 0.2),
+        rotazione: 25.0,
+        morbidezza: 0.3,
+    };
+    d.livelli[0].maschera = Some(Maschera {
+        parti: vec![parte(
+            Forma::Pennello(vec![
+                tratto(&[(0.1, 0.2), (0.6, 0.5), (0.9, 0.3)], false),
+                tratto(&[(0.5, 0.4)], true),
+            ]),
+            Operazione::Somma,
+        )],
+        inverti: false,
+    });
+    d.livelli[1].maschera = Some(Maschera {
+        parti: vec![
+            parte(
+                Forma::Lineare {
+                    inizio: (0.0, 0.1),
+                    fine: (0.8, 0.7),
+                },
+                Operazione::Somma,
+            ),
+            parte(ellisse.clone(), Operazione::Sottrai),
+        ],
+        inverti: false,
+    });
+    d.livelli[3].maschera = Some(Maschera {
+        parti: vec![parte(ellisse, Operazione::Somma)],
+        inverti: true,
+    });
+    d
+}
+
+#[test]
+fn maschere_su_gpu_e_su_cpu() {
+    let senza = documento_a_cinque_livelli();
+    let d = con_maschere(documento_a_cinque_livelli());
+    let (cpu, gpu) = (d.compone(), motore().compone(&d).unwrap());
+    // la prova non vale se le maschere non cambiano il risultato
+    let cambia = de_massimo(&senza.compone(), &cpu);
+    assert!(cambia > 3.0, "le maschere muovono il risultato di {cambia}");
+    let de = de_massimo(&cpu, &gpu);
+    println!("maschere: ΔE2000 massimo {de:.4}, scarto dalle stesse senza maschere {cambia:.2}");
+    assert!(de < 1.0, "ΔE2000 massimo {de}");
+    // a bande di 7 righe (l'ultima più corta) dà lo stesso della foto intera
+    assert_eq!(
+        motore().compone(&d).unwrap(),
+        motore().compone_a_bande(&d, 97 * 12 * 7).unwrap()
+    );
+}
+
+#[test]
+fn la_maschera_decide_dove_il_livello_agisce() {
+    // livello di regolazione (+2 stop) con sfumatura lineare da x = 0,2 a x = 0,8 su un documento di 100 pixel
+    let mut d = Documento::nuovo(foto(100, 20, 3));
+    let mut l = livello(
+        "luce",
+        Contenuto::Regolazione(Regolazioni {
+            esposizione: 2.0,
+            ..Default::default()
+        }),
+        1.0,
+        Fusione::Normale,
+    );
+    l.maschera = Some(Maschera {
+        parti: vec![Parte {
+            forma: Forma::Lineare {
+                inizio: (0.2, 0.0),
+                fine: (0.8, 0.0),
+            },
+            operazione: Operazione::Somma,
+            inverti: false,
+        }],
+        inverti: false,
+    });
+    d.livelli.push(l.clone());
+    let con = d.compone();
+    d.livelli[0].maschera = None;
+    let piena = d.compone();
+    let i = |x: usize| (5 * 100 + x) * 3;
+    // prima dell'inizio la maschera è 1: come senza; dopo la fine è 0: la foto com'era
+    assert_eq!(con[i(5)..i(5) + 3], piena[i(5)..i(5) + 3]);
+    assert_eq!(con[i(95)..i(95) + 3], d.fondo.rgb[i(95)..i(95) + 3]);
+    // a metà il risultato sta fra i due, a mezza opacità (maschera 0,508 a x = 49)
+    let (fondo, tutto, meta) = (d.fondo.rgb[i(49) + 1], piena[i(49) + 1], con[i(49) + 1]);
+    let atteso = fondo + (tutto - fondo) * 0.508;
+    assert!(
+        (meta - atteso).abs() < 1e-3 * atteso.max(1.0),
+        "{meta} invece di {atteso}"
+    );
+    // una maschera senza parti spegne il livello
+    d.livelli[0].maschera = Some(Maschera::default());
+    assert_eq!(d.compone(), d.fondo.rgb);
 }

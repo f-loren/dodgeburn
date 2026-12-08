@@ -10,6 +10,7 @@ pub mod gpu;
 pub mod immagine;
 mod jpeg;
 pub mod livelli;
+pub mod maschere;
 mod metadati;
 pub mod raw;
 pub mod regolazioni;

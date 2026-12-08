@@ -5,11 +5,11 @@
 //! lineari (una scelta di fisica, non di Photoshop, che fonde sui valori codificati: lì «moltiplica» scurisce di più).
 //! Il fondo (lo sviluppo del RAW, o la foto aperta) è sempre opaco; sopra stanno i livelli, dal basso in alto.
 //!
-//! shortcut: nessuna maschera sui livelli di regolazione (arrivano con le maschere, SPEC §3.4); l'analisi di alte
-//! luci, ombre e contrasto è misurata sul fondo, non su ciò che sta sotto il livello; da rivedere con l'analisi su GPU.
+//! shortcut: l'analisi di alte luci, ombre e contrasto è misurata sul fondo, non su ciò che sta sotto il livello; da rivedere con l'analisi su GPU.
 
 use crate::colore::Rgb;
 use crate::immagine::Immagine;
+use crate::maschere::Maschera;
 use crate::regolazioni::Regolazioni;
 use crate::toni::{Analisi, analizza};
 use std::sync::Arc;
@@ -124,6 +124,8 @@ pub struct Livello {
     pub opacita: f32,
     pub fusione: Fusione,
     pub contenuto: Contenuto,
+    /// `None`: il livello vale dappertutto. Moltiplica l'opacità pixel per pixel (SPEC §3.4).
+    pub maschera: Option<Maschera>,
 }
 
 impl Livello {
@@ -134,6 +136,7 @@ impl Livello {
             opacita: 1.0,
             fusione: Fusione::Normale,
             contenuto,
+            maschera: None,
         }
     }
 
@@ -201,6 +204,7 @@ impl Documento {
                 Contenuto::Pixel(p) => Some(p.inversa()),
                 Contenuto::Regolazione(_) => None,
             };
+            let maschera = livello.maschera.as_ref().map(|m| m.rasterizza(l, a));
             for y in 0..a {
                 for x in 0..l {
                     let i = (y * l + x) * 3;
@@ -215,6 +219,7 @@ impl Documento {
                             None => (cb, 0.0),
                         },
                     };
+                    let alfa = alfa * maschera.as_ref().map_or(1.0, |m| m[y * l + x]);
                     let b = fondi(livello.fusione, cb, cs);
                     for k in 0..3 {
                         fuori[i + k] = cb[k] * (1.0 - alfa) + alfa * b[k];

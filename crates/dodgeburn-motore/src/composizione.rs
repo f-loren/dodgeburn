@@ -122,11 +122,18 @@ impl Motore {
             let parole: Vec<u32> = [tipo, liv.fusione.codice(), liv.opacita.to_bits(), lw, la]
                 .into_iter()
                 .chain(m.map(f32::to_bits))
+                .chain([u32::from(liv.maschera.is_some())])
                 .collect();
             let b = buffer(parole.len() as u64 * 4, dal_cpu);
             self.queue.write_buffer(&b, 0, &byte(&parole));
             strati.push((b, vista.create_view(&Default::default())));
         }
+
+        // i piani delle maschere si calcolano una volta sola, qui, e vanno alla GPU a bande come la foto
+        let piani: Vec<Option<Vec<f32>>> = livelli
+            .iter()
+            .map(|x| x.maschera.as_ref().map(|m| m.rasterizza(l, a)))
+            .collect();
 
         let righe_per_banda = ((tetto / (l as u64 * 12)) as usize).clamp(1, a);
         let tutto = wgpu::BufferUsages::STORAGE
@@ -148,7 +155,7 @@ impl Motore {
             self.queue.write_buffer(&sotto, 0, &byte(&banda));
 
             let mut enc = self.device.create_command_encoder(&Default::default());
-            for (liv, (b_strato, vista)) in livelli.iter().zip(&strati) {
+            for ((liv, (b_strato, vista)), piano) in livelli.iter().zip(&strati).zip(&piani) {
                 let neutra = Default::default();
                 let r = match &liv.contenuto {
                     Contenuto::Regolazione(r) => r,
@@ -212,6 +219,17 @@ impl Motore {
                         })
                         .collect(),
                 );
+                let b_maschera = buffer(
+                    piano.as_ref().map_or(4, |_| (l * righe) as u64 * 4),
+                    dal_cpu,
+                );
+                if let Some(piano) = piano {
+                    let banda: Vec<u32> = piano[y0 * l..(y0 + righe) * l]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect();
+                    self.queue.write_buffer(&b_maschera, 0, &byte(&banda));
+                }
                 let g1 = gruppo(
                     1,
                     vec![
@@ -222,6 +240,10 @@ impl Motore {
                         wgpu::BindGroupEntry {
                             binding: 1,
                             resource: wgpu::BindingResource::TextureView(vista),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: b_maschera.as_entire_binding(),
                         },
                     ],
                 );
