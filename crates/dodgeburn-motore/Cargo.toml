@@ -15,7 +15,7 @@ xmp_toolkit = "1.12"
 rawler = "0.8.0"
 kamadak-exif = "0.6"
 
-# jpegli compila libjpegli con cmake; su Windows (MSVC) la libreria finisce in una sottocartella per configurazione
-# che il suo build.rs non cerca, e il collegamento fallisce: lì i JPEG escono col codificatore di `image`.
-[target.'cfg(not(windows))'.dependencies]
+# jpegli compila libjpegli con cmake. Con il generatore di Visual Studio, su Windows la libreria finisce in una
+# sottocartella per configurazione (lib/Release) che il build.rs di jpegli-sys non cerca (LNK1181): lì serve un
+# generatore a configurazione singola, `CMAKE_GENERATOR=Ninja` (la CI lo imposta, vedi prove.yml).
 jpegli = "0.1.0"
