@@ -134,10 +134,36 @@ component Istogramma inherits Rectangle {
     clip: true;
     accessible-role: image;
     accessible-label: "Istogramma";
+    // Tracciati SVG nella tela 276×76 del mockup, dal motore (`istogramma.rs`): rosso, verde, blu, luminanza.
+    in property <string> curva-r;
+    in property <string> curva-g;
+    in property <string> curva-b;
+    in property <string> curva-l;
     for i in 9: Rectangle {
         x: (i + 1) * parent.width / 10;
         width: 1px;
         background: rgba(255, 255, 255, 0.09);
+    }
+    for traccia in [
+        { curva: root.curva-r, colore: #ff6b5e8c },
+        { curva: root.curva-g, colore: #5fd16a8c },
+        { curva: root.curva-b, colore: #5aa2ff99 },
+    ]: Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 276;
+        viewbox-height: 76;
+        commands: traccia.curva;
+        stroke: traccia.colore;
+        stroke-width: 1px;
+    }
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 276;
+        viewbox-height: 76;
+        commands: root.curva-l;
+        fill: rgba(255, 255, 255, 0.42);
     }
 }
 
@@ -153,6 +179,10 @@ export component Finestra inherits Window {
     default-font-weight: 400;
 
     in property <image> foto;
+    in property <string> curva-r;
+    in property <string> curva-g;
+    in property <string> curva-b;
+    in property <string> curva-l;
     in property <string> nome-file: "DSC_4127.NEF";
     in property <string> stato-salvataggio: "Modifiche salvate";
     in property <string> zoom: "52%";
@@ -363,7 +393,15 @@ export component Finestra inherits Window {
             }
             Rectangle {
                 height: 82px;
-                Istogramma { x: Tema.margine; width: parent.width - 2 * Tema.margine; y: 2px; }
+                Istogramma {
+                    x: Tema.margine;
+                    width: parent.width - 2 * Tema.margine;
+                    y: 2px;
+                    curva-r: root.curva-r;
+                    curva-g: root.curva-g;
+                    curva-b: root.curva-b;
+                    curva-l: root.curva-l;
+                }
             }
             HorizontalLayout {
                 padding-left: Tema.margine;
