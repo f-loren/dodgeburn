@@ -230,6 +230,7 @@ impl Ritaglio {
             rgb,
             avviso: img.avviso.clone(),
             vista: img.vista,
+            bianco: img.bianco.clone(),
         }
     }
 }
@@ -392,6 +393,7 @@ impl Motore {
             rgb,
             avviso: img.avviso.clone(),
             vista: img.vista,
+            bianco: img.bianco.clone(),
         })
     }
 }
