@@ -1,0 +1,3 @@
+# su Windows git non deve convertire le righe: le impronte sha256 sono dei byte esatti, e gli script girano in bash
+* text=auto eol=lf
+riferimenti/* -text
