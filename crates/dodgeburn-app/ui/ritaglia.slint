@@ -47,8 +47,8 @@ component Riquadro inherits Rectangle {
     private property <float> s: Math.abs(Ritagliatore.seno);
     private property <float> ingombro-l: Ritagliatore.foto-l * root.c + Ritagliatore.foto-a * root.s;
     private property <float> ingombro-a: Ritagliatore.foto-l * root.s + Ritagliatore.foto-a * root.c;
-    // pixel di schermo per pixel dell'anteprima
-    out property <float> scala: max(0.0001, min(root.width / 1px / max(root.ingombro-l, 1), root.height / 1px / max(root.ingombro-a, 1)));
+    // pixel di schermo per pixel dell'anteprima; 3 px liberi per lato: le maniglie stanno fuori dal filo
+    out property <float> scala: max(0.0001, min((root.width - 6px) / 1px / max(root.ingombro-l, 1), (root.height - 6px) / 1px / max(root.ingombro-a, 1)));
     // il centro del riquadro: dal centro della foto, girato come la foto
     private property <float> dx: Ritagliatore.cx - Ritagliatore.foto-l / 2;
     private property <float> dy: Ritagliatore.cy - Ritagliatore.foto-a / 2;
