@@ -4,6 +4,7 @@
 //! Questo è il riferimento su CPU: l'esportazione vera passerà dalla GPU (prova C3).
 //! Il file di partenza si apre solo in lettura; si scrive sempre un file nuovo, mai sopra una sorgente.
 
+use crate::bianco::Bianco;
 use crate::colore::{Mat3, REC2020_A_SRGB, Rgb, per, srgb_codifica};
 use crate::regolazioni::Regolazioni;
 use crate::toni;
@@ -30,6 +31,7 @@ const REC2020_A_P3: Mat3 = [
 ];
 
 /// Foto in Rec. 2020 lineare, tre valori `f32` per pixel, riga dopo riga.
+#[derive(Clone)]
 pub struct Immagine {
     pub larghezza: u32,
     pub altezza: u32,
@@ -38,6 +40,8 @@ pub struct Immagine {
     pub avviso: Option<String>,
     /// Come la scena diventa schermo: i RAW passano dalla sigmoide, JPEG e PNG vanno così come sono (R41).
     pub vista: Vista,
+    /// Per i RAW: da dove si cambia il bianco in kelvin veri. Senza, temperatura e tinta sono scarti relativi.
+    pub bianco: Option<Bianco>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -165,12 +169,43 @@ pub fn apri(percorso: &Path) -> Result<Immagine, Errore> {
         rgb,
         avviso,
         vista: Vista::Passthrough,
+        bianco: None,
     })
 }
 
 impl Immagine {
+    /// Per un RAW con kelvin veri: la matrice del bianco per i cursori `r`; `None` per gli altri e a cursori fermi.
+    pub fn matrice_bianco(&self, r: &Regolazioni) -> Option<Mat3> {
+        let b = self.bianco.as_ref()?;
+        (r.temperatura != 0.0 || r.tinta != 0.0).then(|| b.matrice_relativa(r.temperatura, r.tinta))
+    }
+
+    /// `r` senza temperatura e tinta, se il bianco di questa foto lo fa `matrice_bianco`.
+    pub fn senza_bianco(&self, r: &Regolazioni) -> Regolazioni {
+        if self.bianco.is_some() {
+            Regolazioni {
+                temperatura: 0.0,
+                tinta: 0.0,
+                ..*r
+            }
+        } else {
+            *r
+        }
+    }
+
+    pub fn applica_matrice(&mut self, m: &Mat3) {
+        for p in self.rgb.chunks_exact_mut(3) {
+            p.copy_from_slice(&per(m, [p[0], p[1], p[2]]));
+        }
+    }
+
     /// Applica le regolazioni della scena a ogni pixel (riferimento su CPU, un solo thread).
     pub fn regola(&mut self, r: &Regolazioni) {
+        // un RAW cambia il bianco con una matrice sola; per il resto temperatura e tinta valgono zero
+        if let Some(m) = self.matrice_bianco(r) {
+            self.applica_matrice(&m);
+        }
+        let r = &self.senza_bianco(r);
         if r.e_neutra() {
             return;
         }
@@ -296,6 +331,7 @@ impl Immagine {
             rgb,
             avviso: None,
             vista: self.vista,
+            bianco: self.bianco.clone(),
         }))
     }
 
@@ -309,6 +345,7 @@ impl Immagine {
                 rgb: self.rgb.clone(),
                 avviso: None,
                 vista: self.vista,
+                bianco: self.bianco.clone(),
             },
         }
     }
@@ -470,6 +507,7 @@ mod prove {
             rgb,
             avviso: None,
             vista: Vista::Passthrough,
+            bianco: None,
         };
         let (_, _, esatto) = codifica(&img, Spazio::Srgb, None, &AtomicBool::new(false)).unwrap();
         for (a, b) in img.in_8bit(Spazio::Srgb).iter().zip(&esatto) {
@@ -616,6 +654,7 @@ mod prove {
             rgb,
             avviso: None,
             vista: Vista::Passthrough,
+            bianco: None,
         };
         // dall'sRGB lineare al Rec. 2020 lineare, come farebbe apri()
         let rgb = sorg
@@ -729,6 +768,7 @@ mod prove {
             rgb: vec![0.2; 40 * 20 * 3],
             avviso: None,
             vista: Vista::Passthrough,
+            bianco: None,
         };
         let no = AtomicBool::new(false);
         let (l, a, v) = codifica(&img, Spazio::Srgb, Some(10), &no).unwrap();
@@ -746,6 +786,7 @@ mod prove {
             rgb: vec![0.0; l * a * 3],
             avviso: None,
             vista: Vista::Passthrough,
+            bianco: None,
         };
         for (i, p) in img.rgb.chunks_exact_mut(3).enumerate() {
             p.fill(if i % l < l / 2 { 0.004 } else { 0.5 });
@@ -768,6 +809,7 @@ mod prove {
             rgb: prima.clone(),
             avviso: None,
             vista: Vista::Passthrough,
+            bianco: None,
             ..img
         };
         ferma.regola(&Regolazioni::default());
