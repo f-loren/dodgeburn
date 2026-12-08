@@ -286,6 +286,7 @@ mod prove {
             rgb: vec![v; (l * a * 3) as usize],
             avviso: None,
             vista: crate::vista::Vista::Passthrough,
+            bianco: None,
         }
     }
 
@@ -357,6 +358,7 @@ mod prove {
             rgb: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             avviso: None,
             vista: crate::vista::Vista::Passthrough,
+            bianco: None,
         };
         let mut d = Documento::nuovo(grigio(2, 2, 0.5));
         let mut p = Pixel::centrata(Arc::new(img), &d.fondo);

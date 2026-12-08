@@ -30,6 +30,7 @@ fn foto(l: usize, a: usize, seme: u32) -> Immagine {
         rgb,
         avviso: None,
         vista: dodgeburn_motore::vista::Vista::Passthrough,
+        bianco: None,
     }
 }
 
@@ -287,6 +288,7 @@ fn l2_ogni_fusione_e_uguale_alla_formula_di_w3c() {
         rgb,
         avviso: None,
         vista: dodgeburn_motore::vista::Vista::Passthrough,
+        bianco: None,
     };
     let m = motore();
     for modo in [
