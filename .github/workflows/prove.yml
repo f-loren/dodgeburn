@@ -35,6 +35,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers libvulkan1 xvfb libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0
+      - name: Ninja per jpegli (Windows)
+        if: matrix.nome == 'windows'
+        shell: bash
+        # col generatore di Visual Studio jpegli-sys non trova la libreria (vedi Cargo.toml del motore)
+        run: echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
         with:

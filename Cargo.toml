@@ -17,3 +17,8 @@ pollster = "0.4"
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-skia", "renderer-skia-software", "compat-1-2", "unstable-wgpu-30", "accessibility", "image-default-formats"] }
 slint-build = "=1.19.1"
 png = "0.17"
+
+# jpegli-sys sceglie la configurazione di cmake dal profilo: con opt-level 0 sarebbe Debug (CRT /MDd su Windows),
+# che non si collega con il C++ delle altre dipendenze (xmp_toolkit, sempre /MD): LNK2038. Con 2 è RelWithDebInfo.
+[profile.dev.package.jpegli-sys]
+opt-level = 2
