@@ -7,6 +7,7 @@
 use crate::{Parametro, VecModel};
 use dodgeburn_motore::bianco::{CENTRO_DI_SERIE, kelvin_da_relativa, relativa_da_kelvin};
 use dodgeburn_motore::immagine::{self, Immagine, Spazio};
+use dodgeburn_motore::istogramma::Istogramma;
 use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::toni::{Analisi, analizza};
 use dodgeburn_motore::{Errore, Motore, software_da_ambiente};
@@ -55,8 +56,8 @@ impl Sviluppo {
             .map_or(CENTRO_DI_SERIE, |b| b.centro())
     }
 
-    /// La foto con le regolazioni date, a 8 bit per la finestra.
-    pub fn pixel(&self, r: &Regolazioni) -> Result<SharedPixelBuffer<Rgb8Pixel>, Errore> {
+    /// La foto con le regolazioni date, a 8 bit per la finestra, con il suo istogramma (contato sulla GPU).
+    pub fn pixel(&self, r: &Regolazioni) -> Result<Sviluppata, Errore> {
         let (l, a) = (self.base.larghezza, self.base.altezza);
         // la misura si prende una volta sull'anteprima com'è, non a ogni movimento dei cursori
         let analisi = r.serve_l_analisi().then(|| {
@@ -64,8 +65,10 @@ impl Sviluppo {
                 .get_or_init(|| analizza(&self.base.rgb, l as usize, a as usize))
         });
         // un RAW cambia il bianco con una matrice sola prima del resto (`Immagine::matrice_bianco`)
-        let rgb = match self.base.matrice_bianco(r) {
-            None => self.motore.sviluppa_con(&self.base, r, analisi)?,
+        let (rgb, istogramma) = match self.base.matrice_bianco(r) {
+            None => self
+                .motore
+                .sviluppa_con_istogramma(&self.base, r, analisi)?,
             Some(m) => {
                 let chiave = (r.temperatura, r.tinta);
                 let mut cache = self.col_bianco.borrow_mut();
@@ -76,7 +79,7 @@ impl Sviluppo {
                 }
                 let img = &cache.as_ref().unwrap().1;
                 self.motore
-                    .sviluppa_con(img, &self.base.senza_bianco(r), analisi)?
+                    .sviluppa_con_istogramma(img, &self.base.senza_bianco(r), analisi)?
             }
         };
         let sviluppata = Immagine {
@@ -87,16 +90,25 @@ impl Sviluppo {
             vista: self.base.vista,
             bianco: None,
         };
-        Ok(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
-            &sviluppata.in_8bit(Spazio::Srgb),
-            l,
-            a,
-        ))
+        Ok(Sviluppata {
+            pixel: SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
+                &sviluppata.in_8bit(Spazio::Srgb),
+                l,
+                a,
+            ),
+            istogramma,
+        })
     }
 }
 
+/// Una foto sviluppata: i pixel per la finestra e il suo istogramma.
+pub struct Sviluppata {
+    pub pixel: SharedPixelBuffer<Rgb8Pixel>,
+    pub istogramma: Istogramma,
+}
+
 /// Il risultato più recente, in attesa di essere disegnato.
-pub type Pronta = Arc<Mutex<Option<SharedPixelBuffer<Rgb8Pixel>>>>;
+pub type Pronta = Arc<Mutex<Option<Sviluppata>>>;
 
 #[derive(Default)]
 struct Stato {
@@ -252,6 +264,34 @@ mod prove {
     }
 
     #[test]
+    fn l_istogramma_e_quello_dei_pixel_mostrati() {
+        let foto = concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg");
+        let s = Sviluppo::apri(Path::new(foto), Sviluppo::motore().unwrap()).unwrap();
+        let v = s
+            .pixel(&Regolazioni {
+                esposizione: 0.5,
+                ..Regolazioni::default()
+            })
+            .unwrap();
+        let mut mostrati = [[0u32; 256]; 3];
+        for p in v.pixel.as_bytes().chunks_exact(3) {
+            for (k, &c) in p.iter().enumerate() {
+                mostrati[k][c as usize] += 1;
+            }
+        }
+        let n = v.pixel.width() * v.pixel.height();
+        for (k, m) in mostrati.iter().enumerate() {
+            // `in_8bit` usa una tabella: qualche pixel su cento può cadere in un codice vicino
+            let lontani: u32 = (0..256)
+                .map(|i| m[i].abs_diff(v.istogramma.canali[k][i]))
+                .sum::<u32>()
+                / 2;
+            println!("canale {k}: {lontani} pixel su {n} in un codice vicino");
+            assert!(lontani * 50 <= n, "canale {k}: {lontani} pixel su {n}");
+        }
+    }
+
+    #[test]
     fn il_lavoratore_salta_le_richieste_vecchie_e_disegna_l_ultima() {
         let foto = concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg");
         let con = |esposizione: f32| Regolazioni {
@@ -281,10 +321,10 @@ mod prove {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        let ultima = pronta.lock().unwrap().take().expect("un risultato");
+        let ultima = pronta.lock().unwrap().take().expect("un risultato").pixel;
         assert_eq!(
             ultima.as_bytes(),
-            attesa.pixel(&con(2.0)).unwrap().as_bytes(),
+            attesa.pixel(&con(2.0)).unwrap().pixel.as_bytes(),
             "l'ultima richiesta deve vincere"
         );
         assert!(l.fermo());
@@ -329,7 +369,7 @@ mod prove {
                     ..Regolazioni::default()
                 })
                 .unwrap();
-            let p = b.as_bytes();
+            let p = b.pixel.as_bytes();
             (p[0] as i32 - p[2] as i32, p.len())
         };
         let (fermo, _) = con(0.0);

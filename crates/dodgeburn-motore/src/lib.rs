@@ -8,6 +8,7 @@ pub mod colore;
 pub mod exif;
 pub mod gpu;
 pub mod immagine;
+pub mod istogramma;
 mod jpeg;
 mod metadati;
 pub mod raw;
@@ -44,6 +45,8 @@ pub struct Motore {
     pub adattatore: wgpu::AdapterInfo,
     /// La pipeline di `sviluppa`: compilarla costa, si fa una volta.
     sviluppo: std::sync::OnceLock<wgpu::ComputePipeline>,
+    /// La pipeline del conteggio dell'istogramma (`istogramma.rs`).
+    istogramma: std::sync::OnceLock<wgpu::ComputePipeline>,
 }
 
 const SHADER: &str = "
@@ -80,6 +83,7 @@ impl Motore {
             device,
             queue,
             sviluppo: Default::default(),
+            istogramma: Default::default(),
         })
     }
 
