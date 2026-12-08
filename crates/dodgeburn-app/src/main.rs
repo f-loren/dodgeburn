@@ -1697,7 +1697,7 @@ mod prove {
         let area = cursore(ui, "Riquadro di ritaglio");
         let (p, d) = (area.absolute_position(), area.size());
         let g = ui.global::<Ritagliatore>();
-        let scala = (d.width / g.get_foto_l()).min(d.height / g.get_foto_a());
+        let scala = ((d.width - 6.0) / g.get_foto_l()).min((d.height - 6.0) / g.get_foto_a());
         let (w, h) = (g.get_w() * scala, g.get_h() * scala);
         let x = p.x + d.width / 2.0 + (g.get_cx() - g.get_foto_l() / 2.0) * scala - w / 2.0;
         let y = p.y + d.height / 2.0 + (g.get_cy() - g.get_foto_a() / 2.0) * scala - h / 2.0;
@@ -1769,6 +1769,29 @@ mod prove {
         // fuori dal riquadro non succede niente
         trascina_puntatore(&ui, (x3 + w3 + 60.0, y3 + h3 / 2.0), (x3 + w3 + 10.0, y3));
         assert_eq!(riquadro(&ui), (x3, y3, w3, h3));
+    }
+
+    /// Il clic vero sui segmenti della barra: le altre prove cambiano `strumento` da codice e non lo coprono.
+    #[test]
+    fn i_segmenti_della_barra_cambiano_strumento() {
+        let ui = nuova();
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        let g = ui.global::<Ritagliatore>();
+        let clic = |nome: &str| {
+            let e = cursore(&ui, nome);
+            let (p, d) = (e.absolute_position(), e.size());
+            let centro = (p.x + d.width / 2.0, p.y + d.height / 2.0);
+            trascina_puntatore(&ui, centro, centro);
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        };
+        clic("Ritaglia");
+        assert_eq!(ui.get_strumento(), 1);
+        assert!(g.get_foto_l() > 0.0, "lo strumento si è aperto sulla foto");
+        clic("Regola");
+        assert_eq!(ui.get_strumento(), 0);
+        // anche dall'accessibilità (VoiceOver)
+        cursore(&ui, "Ritaglia").invoke_accessible_default_action();
+        assert_eq!(ui.get_strumento(), 1);
     }
 
     #[test]
