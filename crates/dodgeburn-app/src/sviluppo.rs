@@ -9,6 +9,7 @@ use dodgeburn_motore::bianco::{CENTRO_DI_SERIE, kelvin_da_relativa, relativa_da_
 use dodgeburn_motore::immagine::{self, Immagine, Spazio};
 use dodgeburn_motore::istogramma::Istogramma;
 use dodgeburn_motore::regolazioni::Regolazioni;
+use dodgeburn_motore::ritaglio::Ritaglio;
 use dodgeburn_motore::toni::{Analisi, analizza};
 use dodgeburn_motore::{Errore, Motore, software_da_ambiente};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
@@ -23,6 +24,8 @@ const LATO_ANTEPRIMA: u32 = 1600;
 pub struct Sviluppo {
     motore: Arc<Motore>,
     base: Immagine,
+    /// dimensioni della foto prima di ridurla: il ritaglio è in pixel di questa
+    originale: (u32, u32),
     analisi: OnceCell<Analisi>,
     /// la foto con il bianco già cambiato (temperatura e tinta a cui si riferisce), per i RAW: i cursori
     /// diversi da quelli del bianco si sviluppano da qui senza rifare la matrice
@@ -42,10 +45,16 @@ impl Sviluppo {
         }
         Ok(Self {
             motore,
+            originale: (originale.larghezza, originale.altezza),
             base: originale.ridotta(LATO_ANTEPRIMA),
             analisi: OnceCell::new(),
             col_bianco: RefCell::new(None),
         })
+    }
+
+    /// Le dimensioni della foto e quelle della sua anteprima, in pixel.
+    pub fn dimensioni(&self) -> ((u32, u32), (u32, u32)) {
+        (self.originale, (self.base.larghezza, self.base.altezza))
     }
 
     /// I kelvin al centro del cursore Temperatura per questa foto (quelli della fotocamera per i RAW).
@@ -56,8 +65,14 @@ impl Sviluppo {
             .map_or(CENTRO_DI_SERIE, |b| b.centro())
     }
 
-    /// La foto con le regolazioni date, a 8 bit per la finestra, con il suo istogramma (contato sulla GPU).
-    pub fn pixel(&self, r: &Regolazioni) -> Result<Sviluppata, Errore> {
+    /// La foto con le regolazioni date, ritagliata e raddrizzata se c'è un `ritaglio` (in pixel della foto non
+    /// ridotta), a 8 bit per la finestra, con il suo istogramma (contato sulla GPU).
+    /// shortcut: l'istogramma è quello della foto intera, non della parte ritagliata.
+    pub fn pixel(
+        &self,
+        r: &Regolazioni,
+        ritaglio: Option<&Ritaglio>,
+    ) -> Result<Sviluppata, Errore> {
         let (l, a) = (self.base.larghezza, self.base.altezza);
         // la misura si prende una volta sull'anteprima com'è, non a ogni movimento dei cursori
         let analisi = r.serve_l_analisi().then(|| {
@@ -82,7 +97,7 @@ impl Sviluppo {
                     .sviluppa_con_istogramma(img, &self.base.senza_bianco(r), analisi)?
             }
         };
-        let sviluppata = Immagine {
+        let mut sviluppata = Immagine {
             larghezza: l,
             altezza: a,
             rgb,
@@ -90,6 +105,11 @@ impl Sviluppo {
             vista: self.base.vista,
             bianco: None,
         };
+        if let Some(t) = ritaglio {
+            let f = l as f32 / self.originale.0 as f32;
+            sviluppata = self.motore.ritaglia(&sviluppata, &t.in_scala(f))?;
+        }
+        let (l, a) = (sviluppata.larghezza, sviluppata.altezza);
         Ok(Sviluppata {
             pixel: SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
                 &sviluppata.in_8bit(Spazio::Srgb),
@@ -112,7 +132,7 @@ pub type Pronta = Arc<Mutex<Option<Sviluppata>>>;
 
 #[derive(Default)]
 struct Stato {
-    richiesta: Option<Regolazioni>,
+    richiesta: Option<(Regolazioni, Option<Ritaglio>)>,
     occupato: bool,
     fine: bool,
 }
@@ -147,7 +167,7 @@ impl Lavoratore {
                         g = cv.wait(g).unwrap();
                     }
                 };
-                match sviluppo.pixel(&r) {
+                match sviluppo.pixel(&r.0, r.1.as_ref()) {
                     Ok(buf) => {
                         // si manda alla finestra un solo "disegna" alla volta: il resto sostituisce il buffer
                         let nuovo = pr.lock().unwrap().replace(buf).is_none();
@@ -163,9 +183,9 @@ impl Lavoratore {
         Self { stato, pronta }
     }
 
-    pub fn chiedi(&self, r: Regolazioni) {
+    pub fn chiedi(&self, r: Regolazioni, ritaglio: Option<Ritaglio>) {
         let (m, cv) = &*self.stato;
-        m.lock().unwrap().richiesta = Some(r);
+        m.lock().unwrap().richiesta = Some((r, ritaglio));
         cv.notify_one();
     }
 
@@ -268,10 +288,13 @@ mod prove {
         let foto = concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg");
         let s = Sviluppo::apri(Path::new(foto), Sviluppo::motore().unwrap()).unwrap();
         let v = s
-            .pixel(&Regolazioni {
-                esposizione: 0.5,
-                ..Regolazioni::default()
-            })
+            .pixel(
+                &Regolazioni {
+                    esposizione: 0.5,
+                    ..Regolazioni::default()
+                },
+                None,
+            )
             .unwrap();
         let mut mostrati = [[0u32; 256]; 3];
         for p in v.pixel.as_bytes().chunks_exact(3) {
@@ -292,6 +315,27 @@ mod prove {
     }
 
     #[test]
+    fn il_ritaglio_cambia_la_foto_sviluppata_e_la_gira() {
+        use dodgeburn_motore::ritaglio::Rapporto;
+        let foto = concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg");
+        let s = Sviluppo::apri(Path::new(foto), Sviluppo::motore().unwrap()).unwrap();
+        let ((l, a), (pl, pa)) = s.dimensioni();
+        assert!(l >= pl && a >= pa);
+        let intera = s.pixel(&Regolazioni::default(), None).unwrap();
+        assert_eq!((intera.pixel.width(), intera.pixel.height()), (pl, pa));
+        // un quadrato centrato, raddrizzato di 3°, poi girato di un quarto: l'anteprima ha le misure del
+        // ritaglio in scala, scambiate, e il suo centro è il centro della foto
+        let mut r = Ritaglio::massimo(l, a, 3.0, Rapporto::Fisso(1.0));
+        r.ruota(1);
+        let v = s.pixel(&Regolazioni::default(), Some(&r)).unwrap();
+        let f = pl as f32 / l as f32;
+        let (w, h) = r.in_scala(f).dimensioni();
+        assert_eq!((v.pixel.width(), v.pixel.height()), (w, h));
+        assert!(w.abs_diff(h) <= 1, "{w}×{h}: un quadrato");
+        assert_eq!(v.istogramma.canali[0].len(), 256);
+    }
+
+    #[test]
     fn il_lavoratore_salta_le_richieste_vecchie_e_disegna_l_ultima() {
         let foto = concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg");
         let con = |esposizione: f32| Regolazioni {
@@ -305,9 +349,9 @@ mod prove {
             let _ = tx.send(p);
         });
         for i in 0..10 {
-            l.chiedi(con(i as f32 / 5.0 - 1.0));
+            l.chiedi(con(i as f32 / 5.0 - 1.0), None);
         }
-        l.chiedi(con(2.0));
+        l.chiedi(con(2.0), None);
         // il primo "disegna" arriva presto; poi si aspetta che il lavoratore abbia finito tutto (sui sistemi
         // lenti, come WARP su Windows, ci vogliono secondi per foto)
         let pronta = rx
@@ -324,7 +368,7 @@ mod prove {
         let ultima = pronta.lock().unwrap().take().expect("un risultato").pixel;
         assert_eq!(
             ultima.as_bytes(),
-            attesa.pixel(&con(2.0)).unwrap().pixel.as_bytes(),
+            attesa.pixel(&con(2.0), None).unwrap().pixel.as_bytes(),
             "l'ultima richiesta deve vincere"
         );
         assert!(l.fermo());
@@ -352,6 +396,7 @@ mod prove {
         };
         Sviluppo {
             motore,
+            originale: (32, 16),
             base,
             analisi: OnceCell::new(),
             col_bianco: RefCell::new(None),
@@ -364,10 +409,13 @@ mod prove {
         assert!((s.centro() - 6504.0).abs() < 100.0, "{}", s.centro());
         let con = |temperatura: f32| {
             let b = s
-                .pixel(&Regolazioni {
-                    temperatura,
-                    ..Regolazioni::default()
-                })
+                .pixel(
+                    &Regolazioni {
+                        temperatura,
+                        ..Regolazioni::default()
+                    },
+                    None,
+                )
                 .unwrap();
             let p = b.pixel.as_bytes();
             (p[0] as i32 - p[2] as i32, p.len())

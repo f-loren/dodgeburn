@@ -10,6 +10,7 @@ mod cartella;
 mod dati;
 mod formato;
 mod istogramma;
+mod ritaglia;
 mod sviluppo;
 
 use cartella::Elenco;
@@ -133,6 +134,8 @@ struct Sessione {
     attesa_cartella: slint::Timer,
     /// il dialogo di sistema è aperto: Cmd/Ctrl+O di nuovo non ne apre un secondo
     dialogo: Cell<bool>,
+    /// il ritaglio della foto corrente (lo strumento Ritaglia)
+    ritaglio: RefCell<ritaglia::Stato>,
 }
 
 impl Sessione {
@@ -196,7 +199,15 @@ impl Sessione {
             cartella_in_arrivo: RefCell::new(None),
             attesa_cartella: slint::Timer::default(),
             dialogo: Cell::new(false),
+            ritaglio: Default::default(),
         });
+        ritaglia::collega(ui, &s);
+        // senza foto vera lo strumento lavora sull'immagine d'esempio
+        let dimensioni = ui.get_foto().size();
+        s.ritaglio_nuova_foto(
+            (dimensioni.width, dimensioni.height),
+            (dimensioni.width, dimensioni.height),
+        );
         let dentro = s.clone();
         ui.on_modifica(move |blocco, i, v| dentro.modifica(blocco as usize, i as usize, v));
         let dentro = s.clone();
@@ -244,6 +255,8 @@ impl Sessione {
         ui.set_focale(s.etichetta_focale().unwrap_or_default().into());
         ui.set_diaframma(s.etichetta_diaframma().unwrap_or_default().into());
         ui.set_tempo(s.etichetta_tempo().unwrap_or_default().into());
+        let (originale, anteprima) = a.sviluppo.dimensioni();
+        self.ritaglio_nuova_foto(originale, anteprima);
         let lavoratore = Rc::new(avvia_lavoratore(a.sviluppo, ui.as_weak()));
         {
             let mut c = self.corrente.borrow_mut();
@@ -273,7 +286,8 @@ impl Sessione {
     fn mostra(&self) {
         let c = self.corrente.borrow();
         if let Some(l) = &c.lavoratore {
-            l.chiedi(sviluppo::regolazioni(c.centro, &*self.modelli));
+            let ritaglio = self.ritaglio.borrow().da_mostrare();
+            l.chiedi(sviluppo::regolazioni(c.centro, &*self.modelli), ritaglio);
         }
     }
 
@@ -696,10 +710,13 @@ fn main() {
     let ui = Finestra::new().unwrap();
     let (mut percorso, mut cattura, mut valori, mut misura) =
         (None, None, Vec::new(), (1440.0, 900.0));
+    let mut ritaglia_riga = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--cattura" => cattura = args.next(),
+            // per le catture: apre lo strumento Ritaglia, con «Angolo=-1.8,Rapporto=5,Quarti=1» (Rapporto è la voce)
+            "--ritaglia" => ritaglia_riga = Some(args.next().unwrap_or_default()),
             "--dimensione" => {
                 let d = args.next().unwrap_or_default();
                 let (l, a) = d.split_once('x').expect("--dimensione vuole LxA");
@@ -752,6 +769,9 @@ fn main() {
                 .parse()
                 .expect("valore non numerico"),
         );
+    }
+    if let Some(riga) = ritaglia_riga {
+        ritaglia::da_riga(&ui, &sessione, &riga);
     }
     let timer = slint::Timer::default();
     if let Some(file) = cattura {
@@ -1280,6 +1300,218 @@ mod prove {
             e.invoke_accessible_increment_action();
         }
         assert_eq!(e.accessible_value().unwrap(), "+100");
+    }
+
+    /// La finestra d'esempio con lo strumento Ritaglia aperto.
+    fn con_ritaglio() -> (Finestra, Rc<Sessione>) {
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let s = Sessione::nuova(&ui, None, None, None, false);
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        ui.show().unwrap();
+        s.strumento_scelto(1);
+        ui.set_strumento(1);
+        // i `changed` valutano il valore a ogni giro: senza un giro qui, 1 e poi 0 non sarebbero un cambio
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        (ui, s)
+    }
+
+    /// Il riquadro com'è in finestra: (x, y, larghezza, altezza) in pixel di schermo, con la foto dritta.
+    fn riquadro(ui: &Finestra) -> (f32, f32, f32, f32) {
+        let area = cursore(ui, "Riquadro di ritaglio");
+        let (p, d) = (area.absolute_position(), area.size());
+        let g = ui.global::<Ritagliatore>();
+        let scala = (d.width / g.get_foto_l()).min(d.height / g.get_foto_a());
+        let (w, h) = (g.get_w() * scala, g.get_h() * scala);
+        let x = p.x + d.width / 2.0 + (g.get_cx() - g.get_foto_l() / 2.0) * scala - w / 2.0;
+        let y = p.y + d.height / 2.0 + (g.get_cy() - g.get_foto_a() / 2.0) * scala - h / 2.0;
+        (x, y, w, h)
+    }
+
+    /// Un gesto del puntatore: preme in `da`, va in `a` e rilascia.
+    fn trascina_puntatore(ui: &Finestra, da: (f32, f32), a: (f32, f32)) {
+        use slint::LogicalPosition;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let w = ui.window();
+        let pos = |p: (f32, f32)| LogicalPosition::new(p.0, p.1);
+        w.dispatch_event(WindowEvent::PointerMoved { position: pos(da) });
+        w.dispatch_event(WindowEvent::PointerPressed {
+            position: pos(da),
+            button: PointerEventButton::Left,
+        });
+        w.dispatch_event(WindowEvent::PointerMoved {
+            position: pos(((da.0 + a.0) / 2.0, (da.1 + a.1) / 2.0)),
+        });
+        w.dispatch_event(WindowEvent::PointerMoved { position: pos(a) });
+        w.dispatch_event(WindowEvent::PointerReleased {
+            position: pos(a),
+            button: PointerEventButton::Left,
+        });
+    }
+
+    #[test]
+    fn il_riquadro_si_tira_dalle_maniglie_e_si_sposta_dal_corpo() {
+        let (ui, _s) = con_ritaglio();
+        let (x0, y0, w0, h0) = riquadro(&ui);
+        assert!(
+            w0 > 300.0 && h0 > 200.0,
+            "il riquadro parte dalla foto intera"
+        );
+        // l'angolo in alto a sinistra, verso l'interno
+        trascina_puntatore(&ui, (x0, y0), (x0 + 40.0, y0 + 30.0));
+        let (x1, y1, w1, h1) = riquadro(&ui);
+        assert!(
+            (x1 - x0 - 40.0).abs() < 1.0 && (y1 - y0 - 30.0).abs() < 1.0,
+            "{x1} {y1}"
+        );
+        assert!((w0 - w1 - 40.0).abs() < 1.0 && (h0 - h1 - 30.0).abs() < 1.0);
+        // il corpo: si sposta tutto, senza cambiare misura
+        trascina_puntatore(
+            &ui,
+            (x1 + w1 / 2.0, y1 + h1 / 2.0),
+            (x1 + w1 / 2.0 - 25.0, y1 + h1 / 2.0 - 10.0),
+        );
+        let (x2, y2, w2, h2) = riquadro(&ui);
+        assert!(
+            (x2 - x1 + 25.0).abs() < 1.0 && (y2 - y1 + 10.0).abs() < 1.0,
+            "{x2} {y2}"
+        );
+        assert!((w2 - w1).abs() < 0.1 && (h2 - h1).abs() < 0.1);
+        // un bordo: solo il lato destro
+        trascina_puntatore(
+            &ui,
+            (x2 + w2, y2 + h2 / 2.0),
+            (x2 + w2 - 60.0, y2 + h2 / 2.0 + 99.0),
+        );
+        let (x3, y3, w3, h3) = riquadro(&ui);
+        assert!(
+            (w3 - w2 + 60.0).abs() < 1.0
+                && (h3 - h2).abs() < 0.1
+                && (x3 - x2).abs() < 0.1
+                && (y3 - y2).abs() < 0.1
+        );
+        // fuori dal riquadro non succede niente
+        trascina_puntatore(&ui, (x3 + w3 + 60.0, y3 + h3 / 2.0), (x3 + w3 + 10.0, y3));
+        assert_eq!(riquadro(&ui), (x3, y3, w3, h3));
+    }
+
+    #[test]
+    fn angolo_rapporti_e_quarti_cambiano_il_riquadro_e_le_scritte() {
+        let (ui, s) = con_ritaglio();
+        let g = ui.global::<Ritagliatore>();
+        let (l, a) = (g.get_foto_l(), g.get_foto_a());
+        assert_eq!(
+            (g.get_rapporto().as_str(), g.get_angolo().testo.as_str()),
+            ("Libero", "0°")
+        );
+        g.invoke_angolo_cambiato(-1.84);
+        assert_eq!(
+            (g.get_angolo().valore, g.get_angolo().testo.as_str()),
+            (-1.8, "−1,8°")
+        );
+        assert_eq!(g.get_rotazione(), -1.8);
+        assert!(
+            g.get_w() < l && g.get_h() < a,
+            "raddrizzare stringe il riquadro per non uscire dalla foto"
+        );
+        g.invoke_scegli_rapporto(5);
+        assert_eq!((g.get_rapporto().as_str(), g.get_voce()), ("3 : 2", 5));
+        assert!((g.get_w() / g.get_h() - 1.5).abs() < 0.01);
+        g.invoke_scambia();
+        assert_eq!(g.get_rapporto().as_str(), "2 : 3");
+        assert!(g.get_h() > g.get_w());
+        g.invoke_ruota();
+        assert_eq!(g.get_rotazione(), 88.2);
+        assert_eq!(
+            g.get_rapporto().as_str(),
+            "3 : 2",
+            "dopo un quarto di giro il 2 : 3 esce 3 : 2"
+        );
+        assert!(g.get_w() > g.get_h(), "le misure sono quelle dell'uscita");
+        g.invoke_tasto(10.0, 0.0, false);
+        g.invoke_ripristina();
+        assert_eq!(
+            (g.get_rapporto().as_str(), g.get_rotazione(), g.get_w()),
+            ("Libero", 0.0, l)
+        );
+        assert!(s.ritaglio.borrow().applicato.is_none());
+    }
+
+    #[test]
+    fn il_menu_dei_rapporti_si_apre_e_sceglie() {
+        let (ui, _s) = con_ritaglio();
+        let g = ui.global::<Ritagliatore>();
+        cursore(&ui, "Rapporto").invoke_accessible_default_action();
+        let voce = ElementHandle::find_by_accessible_label(&ui, "16 : 9")
+            .next()
+            .expect("il menu aperto elenca i rapporti");
+        voce.invoke_accessible_default_action();
+        assert_eq!(g.get_rapporto().as_str(), "16 : 9");
+        assert!((g.get_w() / g.get_h() - 16.0 / 9.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn fine_applica_il_ritaglio_e_ripristina_lo_toglie() {
+        let (ui, s) = con_ritaglio();
+        let g = ui.global::<Ritagliatore>();
+        g.invoke_scegli_rapporto(2); // 1 : 1
+        cursore(&ui, "Fine").invoke_accessible_default_action();
+        assert_eq!(ui.get_strumento(), 0);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        let r = s
+            .ritaglio
+            .borrow()
+            .applicato
+            .expect("il ritaglio è applicato");
+        assert!((r.larghezza - r.altezza).abs() < 0.01);
+        // riaprendo lo strumento si riparte dal ritaglio applicato
+        ui.set_strumento(1);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        assert_eq!(g.get_rapporto().as_str(), "1 : 1");
+        g.invoke_ripristina();
+        ui.set_strumento(0);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        assert!(
+            s.ritaglio.borrow().applicato.is_none(),
+            "la foto intera non è un ritaglio"
+        );
+    }
+
+    #[test]
+    fn la_barra_del_ritaglio_sta_nello_spazio_della_foto_a_ogni_larghezza() {
+        let (ui, _s) = con_ritaglio();
+        for (larghezza, altezza) in [
+            (800.0, 700.0),
+            (1000.0, 760.0),
+            (1099.0, 760.0),
+            (1440.0, 900.0),
+        ] {
+            ui.window()
+                .set_size(slint::LogicalSize::new(larghezza, altezza));
+            let barra = cursore_gruppo(&ui, "Opzioni del ritaglio");
+            let area = cursore(&ui, "Riquadro di ritaglio");
+            let (px, pl) = (area.absolute_position().x, area.size().width);
+            let (bx, bl) = (barra.absolute_position().x, barra.size().width);
+            assert!(
+                bx >= px - 0.5 && bx + bl <= px + pl + 0.5,
+                "a {larghezza} px la barra esce: {bx}+{bl} contro {px}+{pl}"
+            );
+            // la barra e il cursore dell'angolo non toccano il riquadro della foto
+            assert!(
+                barra.absolute_position().y + barra.size().height <= area.absolute_position().y
+            );
+            let angolo = cursore(&ui, "Angolo");
+            assert!(
+                angolo.absolute_position().y >= area.absolute_position().y + area.size().height
+            );
+            for nome in ["Ripristina", "Fine"] {
+                let e = cursore(&ui, nome);
+                assert!(
+                    e.absolute_position().x + e.size().width <= bx + bl + 0.5,
+                    "a {larghezza} px «{nome}» esce"
+                );
+            }
+        }
     }
 
     #[test]

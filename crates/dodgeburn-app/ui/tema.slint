@@ -22,6 +22,10 @@ export global Tema {
     out property <color> ombra: rgba(0, 0, 0, 0.45);
     out property <color> tacca: rgba(255, 255, 255, 0.4);
     out property <color> traccia-bordo: rgba(255, 255, 255, 0.14);
+    // ritaglio: velo fuori dal riquadro, filo del riquadro, griglia dei terzi
+    out property <color> velo-ritaglio: rgba(8, 8, 8, 0.72);
+    out property <color> bordo-riquadro: rgba(255, 255, 255, 0.9);
+    out property <color> griglia: rgba(255, 255, 255, 0.35);
 
     out property <length> corpo: 12.5px;
     out property <length> corpo-s: 11px;
@@ -31,6 +35,7 @@ export global Tema {
     out property <length> r-pannello: 12px;
     out property <length> r-barra: 10px;
     out property <length> r-controllo: 6px;
+    out property <length> r-menu: 10px;
     out property <length> r-miniatura: 5px;
     out property <length> r-miniatura-livello: 3px;
     out property <length> margine: 14px;
@@ -41,6 +46,9 @@ export global Tema {
     out property <length> larghezza-livelli: 280px;
     out property <length> larghezza-regolazioni: 304px;
     out property <length> altezza-barra: 44px;
+    out property <length> altezza-contesto: 40px;
+    // quanto si può essere lontani da una maniglia del riquadro e afferrarla (28 px in tutto)
+    out property <length> presa: 14px;
     out property <length> altezza-striscia: 80px;
     out property <length> miniatura-w: 90px;
     out property <length> miniatura-h: 60px;
