@@ -369,6 +369,21 @@ fn codifica(
     Ok((l, a, out))
 }
 
+/// Per le prove di colore: la foto con la vista applicata, in Rec. 2020 lineare, TIFF a 16 bit senza profilo
+/// (lo stesso spazio dei riferimenti di darktable). Non protegge niente: è uno strumento, non l'esportazione.
+pub fn scrivi_per_le_prove(img: &Immagine, dest: &Path) -> Result<(), Errore> {
+    // image vuole i 16 bit nell'ordine di byte della macchina
+    let byte: Vec<u8> = img
+        .rgb
+        .chunks_exact(3)
+        .flat_map(|p| img.vista.applica([p[0], p[1], p[2]]))
+        .flat_map(|v| ((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_ne_bytes())
+        .collect();
+    let mut f = BufWriter::new(File::create(dest).map_err(errore)?);
+    metadati::scrivi_tiff(&mut f, &byte, img.larghezza, img.altezza, true, &[], &[])?;
+    f.flush().map_err(errore)
+}
+
 /// Scrive `img` (già regolata) in `dest`. Rifiuta una destinazione protetta o già esistente (salvo `sovrascrivi`).
 /// Quando `annulla` diventa vera si ferma e non lascia nulla.
 pub fn esporta(

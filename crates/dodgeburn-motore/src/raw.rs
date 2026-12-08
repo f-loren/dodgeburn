@@ -1,8 +1,8 @@
 //! Apertura dei RAW con rawler (SPEC §3.1): scarto del nero, demosaicatura, ritaglio, bilanciamento «Fotocamera»
 //! (i coefficienti scritti nel file, R43) e matrice colore della fotocamera fino a Rec. 2020 lineare. Niente
 //! viene tagliato: i valori sopra 1 restano, li gestisce la vista (`Vista::Sigmoide`).
-//! shortcut: solo RAW a tre colori (Bayer RGB e X-Trans); l'esposizione di serie è fissa a +0,7 EV come la
-//! preimpostazione di darktable e va confermata dalla prova C8; il nero non ha la correzione di darktable.
+//! shortcut: solo RAW a tre colori (Bayer RGB e X-Trans); niente compensazione per la conservazione delle luci
+//! (`compensate_hilite_pres` di darktable vale zero con il ritaglio di serie).
 
 use crate::colore::{Mat3, REC2020_A_XYZ};
 use crate::immagine::Immagine;
@@ -25,8 +25,19 @@ pub const ESTENSIONI: [&str; 12] = [
 /// Le fotocamere provate (V7); le altre si aprono con l'avviso «fotocamera non provata».
 const PROVATE: [&str; 5] = ["D610", "D500", "D200", "D3000", "ILCE-7S"];
 
-/// Più o meno l'esposizione che darktable dà ai RAW di serie (flusso scene-referred).
+/// L'esposizione che darktable 5.6 dà ai RAW di serie nel flusso scene-referred (exposure.c, `reload_defaults`):
+/// +0,7 EV, meno la compensazione scritta nel file (quella della fotocamera, limitata a ±5), e uno scarto del nero.
 const ESPOSIZIONE_DI_SERIE_EV: f32 = 0.7;
+const NERO_DI_SERIE: f32 = -1.0 / 4096.0; // −0,000244140625 come in darktable
+
+/// `(valore − nero) · scala` come il modulo exposure di darktable: `scala = 1 / (2^−EV − nero)`.
+fn scala_di_serie(compensazione_ev: Option<f32>) -> f32 {
+    let compensazione = compensazione_ev
+        .filter(|c| c.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-5.0, 5.0);
+    1.0 / (2f32.powf(-(ESPOSIZIONE_DI_SERIE_EV - compensazione)) - NERO_DI_SERIE)
+}
 
 pub fn e_raw(percorso: &Path) -> bool {
     percorso
@@ -48,6 +59,36 @@ fn bilanciamento(wb: [f32; 4]) -> [f32; 3] {
 fn camera_a_rec2020(xyz_a_camera: [[f32; 3]; 3]) -> Mat3 {
     let rec2020_a_camera = normalize(multiply(&xyz_a_camera, &REC2020_A_XYZ));
     pseudo_inverse(rec2020_a_camera)
+}
+
+/// Quel che serve per le prove di colore: chi ha scattato e il bianco scritto nel file.
+#[derive(Debug)]
+pub struct InfoRaw {
+    pub marca: String,
+    pub modello: String,
+    /// moltiplicatori R, G, B, G2 del file (NaN se mancano)
+    pub bianco: [f32; 4],
+    pub larghezza: usize,
+    pub altezza: usize,
+}
+
+pub fn info(percorso: &Path) -> Result<InfoRaw, Errore> {
+    let sorgente = RawSource::new(percorso).map_err(errore)?;
+    let decoder = rawler::get_decoder(&sorgente).map_err(errore)?;
+    let parametri = RawDecodeParams { image_index: 0 };
+    let raw = decoder
+        .raw_image(&sorgente, &parametri, false)
+        .map_err(errore)?;
+    let m = decoder
+        .raw_metadata(&sorgente, &parametri)
+        .map_err(errore)?;
+    Ok(InfoRaw {
+        marca: m.make,
+        modello: m.model,
+        bianco: raw.wb_coeffs,
+        larghezza: raw.width,
+        altezza: raw.height,
+    })
 }
 
 pub fn apri(percorso: &Path) -> Result<Immagine, Errore> {
@@ -101,14 +142,19 @@ pub fn apri(percorso: &Path) -> Result<Immagine, Errore> {
     }
     let m = camera_a_rec2020(xyz_a_camera);
     let wb = bilanciamento(raw.wb_coeffs);
-    let guadagno = 2.0f32.powf(ESPOSIZIONE_DI_SERIE_EV);
+    let compensazione = metadati
+        .exif
+        .exposure_bias
+        .filter(|b| b.d != 0)
+        .map(|b| b.n as f32 / b.d as f32);
+    let scala = scala_di_serie(compensazione);
 
     let (l, a) = (pixel.width as u32, pixel.height as u32);
     let mut rgb = Vec::with_capacity(pixel.data.len() * 3);
     for p in &pixel.data {
         let c = [p[0] * wb[0], p[1] * wb[1], p[2] * wb[2]];
         for riga in &m {
-            rgb.push((riga[0] * c[0] + riga[1] * c[1] + riga[2] * c[2]) * guadagno);
+            rgb.push((riga[0] * c[0] + riga[1] * c[1] + riga[2] * c[2] - NERO_DI_SERIE) * scala);
         }
     }
     drop(pixel);
@@ -200,6 +246,17 @@ mod prove {
         assert_eq!(bilanciamento([4.0, 2.0, 3.0, 2.0]), [2.0, 1.0, 1.5]);
         assert_eq!(bilanciamento([f32::NAN; 4]), [1.0; 3]);
         assert_eq!(bilanciamento([0.0, 1.0, 1.0, 1.0]), [1.0; 3]);
+    }
+
+    #[test]
+    fn l_esposizione_di_serie_segue_darktable() {
+        // senza compensazione: +0,7 EV (con il piccolo scarto del nero)
+        assert!((scala_di_serie(None).log2() - 0.7).abs() < 2e-3);
+        // una foto scattata a −1 EV si schiarisce di un EV in più
+        assert!((scala_di_serie(Some(-1.0)).log2() - 1.7).abs() < 2e-3);
+        // dati assurdi si limitano a ±5 EV, quelli non numerici si ignorano
+        assert!((scala_di_serie(Some(40.0)).log2() - (0.7 - 5.0)).abs() < 5e-3);
+        assert_eq!(scala_di_serie(Some(f32::NAN)), scala_di_serie(None));
     }
 
     #[test]
