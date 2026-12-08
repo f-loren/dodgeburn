@@ -318,8 +318,11 @@ fn canale_sigmoide(x: f32) -> f32 {
     return p.s_bianco * pow(1.0 / (1.0 + p.s_ec / film), p.s_pc);
 }
 
+// i canali stanno in array, non in vec3f: scrivere un vettore con un indice variabile non si compila con FXC (Windows)
+alias Tre = array<f32, 3>;
+
 // il posto di `i` nell'ordine decrescente, a parità l'indice più basso prima (come l'ordinamento stabile su CPU)
-fn rango(q: vec3f, i: u32) -> u32 {
+fn rango(q: Tre, i: u32) -> u32 {
     var r = 0u;
     for (var j = 0u; j < 3u; j++) {
         if j != i && (q[j] > q[i] || (q[j] == q[i] && j < i)) { r++; }
@@ -333,8 +336,9 @@ fn vista_sigmoide(c: vec3f) -> vec3f {
     let minimo = min(c.x, min(c.y, c.z));
     var k = 1.0;
     if minimo < 0.0 { k = -media / (minimo - media); }
-    let q = vec3f(media) + k * (c - vec3f(media));
-    let pc = vec3f(canale_sigmoide(q.x), canale_sigmoide(q.y), canale_sigmoide(q.z));
+    let qv = vec3f(media) + k * (c - vec3f(media));
+    let q = Tre(qv.x, qv.y, qv.z);
+    let pc = Tre(canale_sigmoide(qv.x), canale_sigmoide(qv.y), canale_sigmoide(qv.z));
     // tinta conservata al 100 %
     var ordine = array<u32, 3>(0u, 0u, 0u);
     for (var i = 0u; i < 3u; i++) { ordine[rango(q, i)] = i; }
@@ -343,13 +347,13 @@ fn vista_sigmoide(c: vec3f) -> vec3f {
     var scala_mid = 0.0;
     if croma != 0.0 { scala_mid = (q[md] - q[mn]) / croma; }
     let mid_tinta = pc[mn] + (pc[mx] - pc[mn]) * scala_mid;
-    let energia_canale = pc.x + pc.y + pc.z;
+    let energia_canale = pc[0] + pc[1] + pc[2];
     let energia_tinta = pc[mn] + mid_tinta + pc[mx];
     let somma = q[mn] + q[md];
     var fusione = 0.0;
     if somma != 0.0 { fusione = 2.0 * q[mn] / somma; }
     let energia = fusione * energia_canale + (1.0 - fusione) * energia_tinta;
-    var o = vec3f(0.0);
+    var o = Tre(0.0, 0.0, 0.0);
     if mid_tinta <= pc[md] {
         let m = (scala_mid * pc[mx] + (1.0 - scala_mid) * (energia - pc[mx])) / (1.0 + (1.0 - scala_mid));
         o[mn] = energia - pc[mx] - m;
@@ -361,7 +365,7 @@ fn vista_sigmoide(c: vec3f) -> vec3f {
         o[md] = m;
         o[mx] = energia - pc[mn] - m;
     }
-    return o;
+    return vec3f(o[0], o[1], o[2]);
 }
 
 @compute @workgroup_size(8, 8, 1)
