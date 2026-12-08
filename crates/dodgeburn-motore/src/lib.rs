@@ -12,6 +12,7 @@ mod jpeg;
 mod metadati;
 pub mod raw;
 pub mod regolazioni;
+pub mod ritaglio;
 pub mod sidecar;
 pub mod toni;
 pub mod vista;
@@ -44,6 +45,8 @@ pub struct Motore {
     pub adattatore: wgpu::AdapterInfo,
     /// La pipeline di `sviluppa`: compilarla costa, si fa una volta.
     sviluppo: std::sync::OnceLock<wgpu::ComputePipeline>,
+    /// La pipeline di `ritaglia`.
+    ritaglio: std::sync::OnceLock<wgpu::ComputePipeline>,
     /// La pipeline del conteggio dell'istogramma (`istogramma.rs`).
     istogramma: std::sync::OnceLock<wgpu::ComputePipeline>,
 }
@@ -82,6 +85,7 @@ impl Motore {
             device,
             queue,
             sviluppo: Default::default(),
+            ritaglio: Default::default(),
             istogramma: Default::default(),
         })
     }
