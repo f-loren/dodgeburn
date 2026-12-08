@@ -17,6 +17,7 @@ fn immagine(l: u32, a: u32, f: impl Fn(u32, u32) -> [f32; 3]) -> Immagine {
         rgb,
         avviso: None,
         vista: Vista::Passthrough,
+        bianco: None,
     }
 }
 
