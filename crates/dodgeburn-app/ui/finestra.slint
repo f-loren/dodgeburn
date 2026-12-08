@@ -207,12 +207,18 @@ export component Finestra inherits Window {
     out property <length> corsa-regolazioni: fl.content-height - fl.height;
     callback apri-foto(/* indice nella striscia */ int);
     callback modifica(/* blocco */ int, /* indice */ int, /* valore */ float);
+    // Il dialogo di sistema per scegliere la cartella da aprire (anche Cmd/Ctrl+O).
+    callback scegli-cartella();
+    // Sotto 1100 px Livelli è un cassetto che si apre dalla barra e si chiude con Esc o un clic fuori.
+    in-out property <bool> cassetto-aperto: false;
 
     // Adattamento alla finestra (scelta di Lorenzo: pannelli di misura piena che si nascondono a scatti):
     // Livelli sparisce sotto 1100 px; Regolazioni resta fino al minimo di 800 px. Tab nasconde o mostra i pannelli.
     // La foto sta sempre intera nello spazio che resta (R42).
-    // shortcut: sotto 1100 px Livelli non si può rimostrare (servirebbe un cassetto); da fare con le schermate 02-03.
+    // Sotto 1100 px Livelli sta in un cassetto sopra la foto, aperto solo su richiesta (R42: nella vista normale
+    // non la copre); sopra 1100 px o con Tab non c'è cassetto.
     private property <bool> livelli-visibili: root.width >= 1100px && !root.alterna;
+    private property <bool> cassetto: root.cassetto-aperto && root.width < 1100px && !root.alterna;
     private property <bool> regolazioni-visibili: !root.alterna;
     private property <length> l-livelli: Tema.larghezza-livelli;
     private property <length> l-regolazioni: Tema.larghezza-regolazioni;
@@ -224,10 +230,14 @@ export component Finestra inherits Window {
     private property <bool> barra-media: root.l-barra < 780px;
     private property <bool> barra-stretta: root.l-barra < 600px;
 
+    // Allargando la finestra il cassetto non resta «aperto» per quando la si stringe di nuovo.
+    changed width => { if root.width >= 1100px { root.cassetto-aperto = false; } }
+
     private property <image> i-occhio: @image-url("../assets/icone/eye.svg");
     private property <image> i-lucchetto: @image-url("../assets/icone/lock.svg");
     private property <image> i-regola: @image-url("../assets/icone/sliders-horizontal.svg");
     private property <image> i-freccia: @image-url("../assets/icone/chevron-down.svg");
+    private property <image> i-cartella: @image-url("../assets/icone/folder-open.svg");
 
     // Avvolge tutto: i tasti non gestiti da un cursore salgono fin qui anche dopo un clic su un pannello.
     FocusScope {
@@ -236,6 +246,9 @@ export component Finestra inherits Window {
         init => { self.focus(); }
         key-pressed(e) => {
             if e.text == Key.Tab { root.alterna = !root.alterna; return accept; }
+            if e.text == Key.Escape && root.cassetto { root.cassetto-aperto = false; return accept; }
+            // Cmd su Mac, Ctrl altrove (Slint li chiama entrambi `control`)
+            if e.modifiers.control && e.text.to-lowercase() == "o" { root.scegli-cartella(); return accept; }
             reject
         }
 
@@ -252,11 +265,20 @@ export component Finestra inherits Window {
     }
 
     // Sinistra: livelli
+    if root.cassetto: TouchArea {
+        z: 9;
+        clicked => { root.cassetto-aperto = false; }
+    }
     Vetro {
-        visible: root.livelli-visibili;
-        x: Tema.distanza; y: Tema.distanza;
+        // fisso o a cassetto, è sempre questo pannello: fuori scena scivola a sinistra
+        x: (root.livelli-visibili || root.cassetto) ? Tema.distanza : -(self.width + 2 * Tema.distanza);
+        animate x { duration: 200ms; easing: ease-out; }
+        visible: root.livelli-visibili || self.x > -self.width;
+        z: 10;
+        // come cassetto parte sotto la barra, che tiene il suo pulsante raggiungibile
+        y: root.livelli-visibili ? Tema.distanza : 2 * Tema.distanza + Tema.altezza-barra;
         width: root.l-livelli;
-        height: parent.height - 2 * Tema.distanza;
+        height: parent.height - self.y - Tema.distanza;
         accessible-role: groupbox;
         accessible-label: "Livelli";
         VerticalLayout {
@@ -307,14 +329,23 @@ export component Finestra inherits Window {
                 opacita-cursore := Rectangle { height: 45px; visible: false; }
             }
             Rectangle { }
-            VerticalLayout {
+            HorizontalLayout {
                 padding-left: Tema.margine;
-                padding-right: Tema.margine;
+                padding-right: 8px;
                 padding-top: 8px;
                 padding-bottom: 2px;
-                spacing: 2px;
-                Text { text: root.cartella; color: Tema.testo; font-weight: Tema.peso-medio; overflow: elide; }
-                Text { text: root.cartella-dettaglio; color: Tema.testo-2; font-size: Tema.corpo-s; overflow: elide; }
+                spacing: 6px;
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: root.cartella; color: Tema.testo; font-weight: Tema.peso-medio; overflow: elide; }
+                    Text { text: root.cartella-dettaglio; color: Tema.testo-2; font-size: Tema.corpo-s; overflow: elide; }
+                }
+                PulsanteIcona {
+                    icona: root.i-cartella;
+                    nome: "Apri una cartella…";
+                    y: (parent.height - self.height) / 2;
+                    premuto => { root.scegli-cartella(); }
+                }
             }
         }
     }
@@ -331,6 +362,13 @@ export component Finestra inherits Window {
             padding-left: Tema.margine;
             padding-right: 8px;
             spacing: 6px;
+            if root.width < 1100px && !root.alterna: PulsanteIcona {
+                icona: @image-url("../assets/icone/layers.svg");
+                nome: "Mostra i livelli";
+                attivo: root.cassetto;
+                y: (parent.height - self.height) / 2;
+                premuto => { root.cassetto-aperto = !root.cassetto-aperto; }
+            }
             VerticalLayout {
                 preferred-width: 190px;
                 min-width: 124px;
