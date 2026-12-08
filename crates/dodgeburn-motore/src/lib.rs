@@ -5,11 +5,14 @@ use std::fmt;
 
 pub mod bianco;
 pub mod colore;
+pub mod composizione;
 pub mod exif;
 pub mod gpu;
 pub mod immagine;
 pub mod istogramma;
 mod jpeg;
+pub mod livelli;
+pub mod maschere;
 mod metadati;
 pub mod raw;
 pub mod regolazioni;
@@ -46,6 +49,8 @@ pub struct Motore {
     pub adattatore: wgpu::AdapterInfo,
     /// La pipeline di `sviluppa`: compilarla costa, si fa una volta.
     sviluppo: std::sync::OnceLock<wgpu::ComputePipeline>,
+    /// La pipeline di `compone` (composizione dei livelli).
+    composizione: std::sync::OnceLock<wgpu::ComputePipeline>,
     /// La pipeline di `ritaglia`.
     ritaglio: std::sync::OnceLock<wgpu::ComputePipeline>,
     /// La pipeline del conteggio dell'istogramma (`istogramma.rs`).
@@ -86,6 +91,7 @@ impl Motore {
             device,
             queue,
             sviluppo: Default::default(),
+            composizione: Default::default(),
             ritaglio: Default::default(),
             istogramma: Default::default(),
         })
