@@ -211,7 +211,12 @@ impl Motore {
                     p.p95,
                     r.esposizione.clamp(-5.0, 5.0),
                 ];
-                let parole: Vec<u32> = intero.into_iter().chain(reali.map(f32::to_bits)).collect();
+                // in coda i cinque parametri della curva di vista, a zero: la composizione resta in scena lineare
+                let parole: Vec<u32> = intero
+                    .into_iter()
+                    .chain(reali.map(f32::to_bits))
+                    .chain([0; 5])
+                    .collect();
                 let b_param = buffer(parole.len() as u64 * 4, dal_cpu);
                 self.queue.write_buffer(&b_param, 0, &byte(&parole));
 

@@ -102,7 +102,8 @@ impl Sviluppo {
             altezza: a,
             rgb,
             avviso: None,
-            vista: self.base.vista,
+            // la GPU ha già applicato la vista (`sviluppa_con_istogramma`)
+            vista: Default::default(),
             bianco: None,
         };
         if let Some(t) = ritaglio {
