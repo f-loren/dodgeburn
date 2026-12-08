@@ -5,13 +5,14 @@
 //! texture wgpu senza copie; l'anteprima è piccola, quindi basta per ora.
 
 use crate::{Parametro, VecModel};
+use dodgeburn_motore::bianco::{CENTRO_DI_SERIE, kelvin_da_relativa, relativa_da_kelvin};
 use dodgeburn_motore::immagine::{self, Immagine, Spazio};
 use dodgeburn_motore::istogramma::Istogramma;
 use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::toni::{Analisi, analizza};
 use dodgeburn_motore::{Errore, Motore, software_da_ambiente};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -23,6 +24,9 @@ pub struct Sviluppo {
     motore: Arc<Motore>,
     base: Immagine,
     analisi: OnceCell<Analisi>,
+    /// la foto con il bianco già cambiato (temperatura e tinta a cui si riferisce), per i RAW: i cursori
+    /// diversi da quelli del bianco si sviluppano da qui senza rifare la matrice
+    col_bianco: RefCell<Option<((f32, f32), Immagine)>>,
 }
 
 impl Sviluppo {
@@ -40,7 +44,16 @@ impl Sviluppo {
             motore,
             base: originale.ridotta(LATO_ANTEPRIMA),
             analisi: OnceCell::new(),
+            col_bianco: RefCell::new(None),
         })
+    }
+
+    /// I kelvin al centro del cursore Temperatura per questa foto (quelli della fotocamera per i RAW).
+    pub fn centro(&self) -> f32 {
+        self.base
+            .bianco
+            .as_ref()
+            .map_or(CENTRO_DI_SERIE, |b| b.centro())
     }
 
     /// La foto con le regolazioni date, a 8 bit per la finestra, con il suo istogramma (contato sulla GPU).
@@ -51,15 +64,31 @@ impl Sviluppo {
             self.analisi
                 .get_or_init(|| analizza(&self.base.rgb, l as usize, a as usize))
         });
-        let (rgb, istogramma) = self
-            .motore
-            .sviluppa_con_istogramma(&self.base, r, analisi)?;
+        // un RAW cambia il bianco con una matrice sola prima del resto (`Immagine::matrice_bianco`)
+        let (rgb, istogramma) = match self.base.matrice_bianco(r) {
+            None => self
+                .motore
+                .sviluppa_con_istogramma(&self.base, r, analisi)?,
+            Some(m) => {
+                let chiave = (r.temperatura, r.tinta);
+                let mut cache = self.col_bianco.borrow_mut();
+                if cache.as_ref().is_none_or(|(k, _)| *k != chiave) {
+                    let mut img = self.base.clone();
+                    img.applica_matrice(&m);
+                    *cache = Some((chiave, img));
+                }
+                let img = &cache.as_ref().unwrap().1;
+                self.motore
+                    .sviluppa_con_istogramma(img, &self.base.senza_bianco(r), analisi)?
+            }
+        };
         let sviluppata = Immagine {
             larghezza: l,
             altezza: a,
             rgb,
             avviso: None,
             vista: self.base.vista,
+            bianco: None,
         };
         Ok(Sviluppata {
             pixel: SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
@@ -160,32 +189,17 @@ impl Drop for Lavoratore {
     }
 }
 
-/// Temperatura in kelvin (come la mostrano i cursori) in scarto relativo da −100 a +100: oltre i 5350 K di
-/// partenza la foto scalda, sotto raffredda. Per i JPEG e PNG il bianco è comunque uno scarto (SPEC §3.1);
-/// per i RAW qui andrà la conversione vera. Provvisoria.
-pub fn temperatura_relativa(kelvin: f32) -> f32 {
-    let (centro, minimo, massimo) = (5350.0_f32, 2000.0_f32, 10000.0_f32);
-    let k = kelvin.clamp(minimo, massimo);
-    let (estremo, verso) = if k >= centro {
-        (massimo, 100.0)
-    } else {
-        (minimo, -100.0)
-    };
-    verso * (k / centro).ln() / (estremo / centro).ln()
-}
-
-/// Il contrario di `temperatura_relativa`: da uno scarto relativo ai kelvin del cursore.
-pub fn kelvin_da_relativa(relativa: f32) -> f32 {
-    let (centro, minimo, massimo) = (5350.0_f32, 2000.0_f32, 10000.0_f32);
-    let estremo = if relativa >= 0.0 { massimo } else { minimo };
-    let k = centro * (relativa.abs().min(100.0) / 100.0 * (estremo / centro).ln()).exp();
-    k.clamp(minimo, massimo)
+/// Temperatura in kelvin (come la mostrano i cursori) in scarto relativo da −100 a +100: oltre il `centro`
+/// la foto scalda, sotto raffredda. Per i JPEG e PNG il bianco è comunque uno scarto (SPEC §3.1), con il centro
+/// di serie; per i RAW il centro è la luce della fotocamera e lo scarto diventa una matrice vera (`Bianco`).
+pub fn temperatura_relativa(centro: f32, kelvin: f32) -> f32 {
+    relativa_da_kelvin(centro, kelvin)
 }
 
 /// Il valore del cursore `etichetta` che dà le regolazioni `r` (il contrario di `regolazioni`).
-pub fn valore_cursore(r: &Regolazioni, etichetta: &str) -> f32 {
+pub fn valore_cursore(centro: f32, r: &Regolazioni, etichetta: &str) -> f32 {
     match etichetta {
-        "Temperatura" => kelvin_da_relativa(r.temperatura),
+        "Temperatura" => kelvin_da_relativa(centro, r.temperatura),
         "Tinta" => r.tinta,
         "Esposizione" => r.esposizione,
         "Contrasto" => r.contrasto,
@@ -200,13 +214,13 @@ pub fn valore_cursore(r: &Regolazioni, etichetta: &str) -> f32 {
 }
 
 /// I valori dei cursori come regolazioni, cercandoli per nome.
-pub fn regolazioni(blocchi: &[Rc<VecModel<Parametro>>]) -> Regolazioni {
+pub fn regolazioni(centro: f32, blocchi: &[Rc<VecModel<Parametro>>]) -> Regolazioni {
     use slint::Model;
     let mut r = Regolazioni::default();
     for p in blocchi.iter().flat_map(|b| b.iter()) {
         let v = p.valore;
         match p.etichetta.as_str() {
-            "Temperatura" => r.temperatura = temperatura_relativa(v),
+            "Temperatura" => r.temperatura = temperatura_relativa(centro, v),
             "Tinta" => r.tinta = v,
             "Esposizione" => r.esposizione = v,
             "Contrasto" => r.contrasto = v,
@@ -228,17 +242,24 @@ mod prove {
 
     #[test]
     fn la_temperatura_di_partenza_non_cambia_niente_e_gli_estremi_sono_pieni() {
-        assert_eq!(temperatura_relativa(5350.0), 0.0);
-        assert!((temperatura_relativa(10000.0) - 100.0).abs() < 1e-3);
-        assert!((temperatura_relativa(2000.0) + 100.0).abs() < 1e-3);
-        assert!(temperatura_relativa(6000.0) > 0.0 && temperatura_relativa(4500.0) < 0.0);
+        for c in [CENTRO_DI_SERIE, 3800.0, 6900.0] {
+            assert_eq!(temperatura_relativa(c, c), 0.0);
+            assert!((temperatura_relativa(c, 10000.0) - 100.0).abs() < 1e-3);
+            assert!((temperatura_relativa(c, 2000.0) + 100.0).abs() < 1e-3);
+            assert!(
+                temperatura_relativa(c, c + 500.0) > 0.0
+                    && temperatura_relativa(c, c - 500.0) < 0.0
+            );
+        }
     }
 
     #[test]
     fn i_kelvin_vanno_e_tornano() {
         for k in [2000.0, 3200.0, 5350.0, 6500.0, 10000.0] {
-            let torna = kelvin_da_relativa(temperatura_relativa(k));
-            assert!((torna - k).abs() < 0.5, "{k} → {torna}");
+            for c in [CENTRO_DI_SERIE, 3800.0] {
+                let torna = kelvin_da_relativa(c, temperatura_relativa(c, k));
+                assert!((torna - k).abs() < 0.5, "{k} ({c}) → {torna}");
+            }
         }
     }
 
@@ -307,5 +328,57 @@ mod prove {
             "l'ultima richiesta deve vincere"
         );
         assert!(l.fermo());
+    }
+
+    /// Una foto grigia con il bianco di un RAW inventato (la luce di partenza è la D65).
+    fn raw_grigio(motore: Arc<Motore>) -> Sviluppo {
+        use dodgeburn_motore::bianco::Bianco;
+        use dodgeburn_motore::colore::{D65_XYZ, per};
+        let m = [
+            [0.86, -0.30, -0.08],
+            [-0.52, 1.30, 0.18],
+            [-0.04, 0.16, 0.62],
+        ];
+        let l = per(&m, D65_XYZ);
+        let bianco = Bianco::nuovo(m, [l[1] / l[0], 1.0, l[1] / l[2]]);
+        assert!(bianco.di_partenza.is_some());
+        let base = Immagine {
+            larghezza: 32,
+            altezza: 16,
+            rgb: vec![0.18; 32 * 16 * 3],
+            avviso: None,
+            vista: Default::default(),
+            bianco: Some(bianco),
+        };
+        Sviluppo {
+            motore,
+            base,
+            analisi: OnceCell::new(),
+            col_bianco: RefCell::new(None),
+        }
+    }
+
+    #[test]
+    fn la_temperatura_di_un_raw_scalda_e_raffredda_davvero() {
+        let s = raw_grigio(Sviluppo::motore().unwrap());
+        assert!((s.centro() - 6504.0).abs() < 100.0, "{}", s.centro());
+        let con = |temperatura: f32| {
+            let b = s
+                .pixel(&Regolazioni {
+                    temperatura,
+                    ..Regolazioni::default()
+                })
+                .unwrap();
+            let p = b.pixel.as_bytes();
+            (p[0] as i32 - p[2] as i32, p.len())
+        };
+        let (fermo, _) = con(0.0);
+        let (caldo, _) = con(60.0);
+        let (freddo, _) = con(-60.0);
+        assert!(fermo.abs() <= 1, "il centro non cambia il grigio: {fermo}");
+        assert!(caldo > fermo + 10, "{caldo}");
+        assert!(freddo < fermo - 10, "{freddo}");
+        // stessa richiesta due volte: la matrice in cache dà lo stesso risultato
+        assert_eq!(con(60.0).0, caldo);
     }
 }
