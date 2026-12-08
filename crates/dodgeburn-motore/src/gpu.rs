@@ -1,12 +1,15 @@
 //! Le regolazioni e i toni su GPU (compute wgpu): lo stesso calcolo di `Regolazioni::applica`, a bande di
 //! righe perché un buffer di memoria della GPU ha un tetto (128 MiB di base, meno di una foto da 24 MP in f32).
 //! Percentili e guida dei toni si misurano ancora sulla CPU (`toni::analizza`) e si caricano.
+//! La vista (sigmoide dei RAW) si applica qui solo per lo schermo (`sviluppa_con_istogramma`), così anche l'istogramma
+//! conta ciò che si vede; l'esportazione resta in scena lineare e la applica `Immagine::in_8bit`.
 //! shortcut: analisi sulla CPU e foto che passa da un buffer, non da una texture; da cambiare quando la foto va a schermo.
 
 use crate::immagine::Immagine;
 use crate::istogramma::Istogramma;
 use crate::regolazioni::Regolazioni;
 use crate::toni::{Analisi, analizza};
+use crate::vista::{Vista, per_la_gpu};
 use crate::{Errore, Motore, errore};
 
 const SHADER: &str = include_str!("shaders/regolazioni.wgsl");
@@ -37,7 +40,9 @@ impl Motore {
         self.sviluppa_a_bande(img, r, analisi, tetto)
     }
 
-    /// Come `sviluppa_con`, con in più l'istogramma della foto sviluppata, contato sulla GPU nello stesso giro.
+    /// Come `sviluppa_con`, ma i pixel tornano come li mostra lo schermo: la vista della foto (`img.vista`, la
+    /// sigmoide dei RAW) è già applicata e chi li disegna non deve rifarla. In più l'istogramma di quella foto,
+    /// contato sulla GPU nello stesso giro.
     pub fn sviluppa_con_istogramma(
         &self,
         img: &Immagine,
@@ -56,7 +61,7 @@ impl Motore {
         analisi: Option<&Analisi>,
         tetto: u64,
     ) -> Result<(Vec<f32>, Istogramma), Errore> {
-        let (pixel, h) = self.sviluppa_e_conta(img, r, analisi, tetto, true)?;
+        let (pixel, h) = self.sviluppa_e_conta(img, r, analisi, tetto, true, img.vista)?;
         Ok((pixel, h.expect("contato")))
     }
 
@@ -68,7 +73,9 @@ impl Motore {
         analisi: Option<&Analisi>,
         tetto: u64,
     ) -> Result<Vec<f32>, Errore> {
-        Ok(self.sviluppa_e_conta(img, r, analisi, tetto, false)?.0)
+        Ok(self
+            .sviluppa_e_conta(img, r, analisi, tetto, false, Vista::Passthrough)?
+            .0)
     }
 
     fn sviluppa_e_conta(
@@ -78,6 +85,7 @@ impl Motore {
         analisi: Option<&Analisi>,
         tetto: u64,
         conta: bool,
+        vista: Vista,
     ) -> Result<(Vec<f32>, Option<Istogramma>), Errore> {
         let (l, a) = (img.larghezza as usize, img.altezza as usize);
         let (guida, (cl, ca)) = analisi.map_or((&[0.0][..], (1, 1)), |x| x.celle());
@@ -123,7 +131,8 @@ impl Motore {
             0,
             &byte(&guida.iter().map(|v| v.to_bits()).collect::<Vec<_>>()),
         );
-        let b_param = buffer(22 * 4, dal_cpu);
+        let (codice_vista, curva) = per_la_gpu(vista);
+        let b_param = buffer(27 * 4, dal_cpu);
 
         let conteggio = conta.then(|| self.conteggio());
         let righe_per_banda = ((tetto / (l as u64 * 12)) as usize).clamp(1, a);
@@ -153,7 +162,7 @@ impl Motore {
                 cl as u32,
                 ca as u32,
                 u32::from(analisi.is_some()),
-                0,
+                codice_vista,
             ];
             let reali = [
                 r.temperatura,
@@ -170,7 +179,9 @@ impl Motore {
                 p.p50,
                 p.p95,
                 r.esposizione.clamp(-5.0, 5.0),
-            ];
+            ]
+            .into_iter()
+            .chain(curva);
             let tutti: Vec<u32> = intero.into_iter().chain(reali.map(f32::to_bits)).collect();
             self.queue.write_buffer(&b_param, 0, &byte(&tutti));
 

@@ -255,3 +255,64 @@ fn l_istogramma_della_gpu_torna_con_il_riferimento() {
         assert_eq!(a_bande, h, "le bande non cambiano il conteggio");
     }
 }
+
+/// La sigmoide dei RAW fatta dallo shader dà lo stesso colore di `Vista::Sigmoide::applica`, anche con luci
+/// molto sopra 1, neri e canali negativi, e l'istogramma conta la foto con la vista già applicata.
+#[test]
+fn la_vista_sigmoide_della_gpu_torna_con_la_cpu() {
+    use dodgeburn_motore::vista::Vista;
+    let motore = Motore::nuovo(software_da_ambiente()).expect("nessun adattatore wgpu");
+    let mut foto = foto_di(97, 83);
+    foto.vista = Vista::Sigmoide;
+    for (i, v) in foto.rgb.iter_mut().enumerate() {
+        *v *= 4.0;
+        // un pixel su 50 ha un canale negativo, uno su 77 è nero e uno su 91 è oltre il bianco
+        if i % 150 == 0 {
+            *v = -0.05 * (1 + i % 3) as f32;
+        } else if i % 231 == 0 {
+            *v = 0.0;
+        } else if i % 273 == 0 {
+            *v = 30.0;
+        }
+    }
+    for r in [
+        Regolazioni::default(),
+        Regolazioni {
+            esposizione: 0.7,
+            contrasto: 20.0,
+            saturazione: 30.0,
+            ..Default::default()
+        },
+    ] {
+        let mut cpu = foto_con(&foto);
+        cpu.regola(&r);
+        let attesa: Vec<f32> = cpu
+            .rgb
+            .chunks_exact(3)
+            .flat_map(|p| Vista::Sigmoide.applica([p[0], p[1], p[2]]))
+            .collect();
+        let analisi = dodgeburn_motore::toni::analizza(&foto.rgb, 97, 83);
+        let (gpu, h) = motore
+            .sviluppa_con_istogramma(&foto, &r, Some(&analisi))
+            .unwrap();
+        let (massimo, medio) = scarto(&attesa, &gpu);
+        println!("sigmoide: scarto massimo {massimo:.3} livelli, medio {medio:.4}");
+        assert!(massimo <= 1.0 && medio < 0.05, "{massimo} {medio}");
+        // la vista cambia davvero la foto, e l'istogramma segue i pixel mostrati
+        let (mosso, _) = scarto(&cpu.rgb, &gpu);
+        assert!(mosso >= 20.0, "la sigmoide muove la foto di soli {mosso}");
+        let diversi = spostati(&h, &Istogramma::da_pixel(&gpu));
+        assert!(diversi * 500 <= 97 * 83, "{diversi} pixel cambiano codice");
+    }
+}
+
+fn foto_con(f: &Immagine) -> Immagine {
+    Immagine {
+        larghezza: f.larghezza,
+        altezza: f.altezza,
+        rgb: f.rgb.clone(),
+        avviso: None,
+        vista: f.vista,
+        bianco: None,
+    }
+}

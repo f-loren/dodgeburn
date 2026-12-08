@@ -21,10 +21,11 @@ const AUMENTO_CROMA: f32 = 0.72;
 
 struct Params {
     larghezza: u32, altezza: u32, y0: u32, righe: u32,
-    celle_l: u32, celle_a: u32, con_analisi: u32, _riempi: u32,
+    celle_l: u32, celle_a: u32, con_analisi: u32, vista: u32,
     temperatura: f32, tinta: f32, esposizione: f32, saturazione: f32, vividezza: f32,
     contrasto: f32, alte_luci: f32, ombre: f32, punto_nero: f32, luminosita: f32,
     p05: f32, p50: f32, p95: f32, esposizione_limitata: f32,
+    s_bianco: f32, s_ec: f32, s_nebbia: f32, s_pf: f32, s_pc: f32,
 }
 
 @group(0) @binding(0) var<storage, read> p: Params;
@@ -310,6 +311,59 @@ fn luminosita(rgb: vec3f) -> vec3f {
     return vec3f(l_nuova) + (scalato - vec3f(l_nuova)) * (compressa / quota);
 }
 
+// ---- vista.rs: la sigmoide di darktable per i RAW, scena → schermo ----
+
+fn canale_sigmoide(x: f32) -> f32 {
+    let film = pow(p.s_nebbia + max(x, 0.0), p.s_pf);
+    return p.s_bianco * pow(1.0 / (1.0 + p.s_ec / film), p.s_pc);
+}
+
+// il posto di `i` nell'ordine decrescente, a parità l'indice più basso prima (come l'ordinamento stabile su CPU)
+fn rango(q: vec3f, i: u32) -> u32 {
+    var r = 0u;
+    for (var j = 0u; j < 3u; j++) {
+        if j != i && (q[j] > q[i] || (q[j] == q[i] && j < i)) { r++; }
+    }
+    return r;
+}
+
+fn vista_sigmoide(c: vec3f) -> vec3f {
+    // i negativi si portano verso il grigio finché sono a zero
+    let media = max((c.x + c.y + c.z) / 3.0, 0.0);
+    let minimo = min(c.x, min(c.y, c.z));
+    var k = 1.0;
+    if minimo < 0.0 { k = -media / (minimo - media); }
+    let q = vec3f(media) + k * (c - vec3f(media));
+    let pc = vec3f(canale_sigmoide(q.x), canale_sigmoide(q.y), canale_sigmoide(q.z));
+    // tinta conservata al 100 %
+    var ordine = array<u32, 3>(0u, 0u, 0u);
+    for (var i = 0u; i < 3u; i++) { ordine[rango(q, i)] = i; }
+    let mx = ordine[0]; let md = ordine[1]; let mn = ordine[2];
+    let croma = q[mx] - q[mn];
+    var scala_mid = 0.0;
+    if croma != 0.0 { scala_mid = (q[md] - q[mn]) / croma; }
+    let mid_tinta = pc[mn] + (pc[mx] - pc[mn]) * scala_mid;
+    let energia_canale = pc.x + pc.y + pc.z;
+    let energia_tinta = pc[mn] + mid_tinta + pc[mx];
+    let somma = q[mn] + q[md];
+    var fusione = 0.0;
+    if somma != 0.0 { fusione = 2.0 * q[mn] / somma; }
+    let energia = fusione * energia_canale + (1.0 - fusione) * energia_tinta;
+    var o = vec3f(0.0);
+    if mid_tinta <= pc[md] {
+        let m = (scala_mid * pc[mx] + (1.0 - scala_mid) * (energia - pc[mx])) / (1.0 + (1.0 - scala_mid));
+        o[mn] = energia - pc[mx] - m;
+        o[md] = m;
+        o[mx] = pc[mx];
+    } else {
+        let m = (pc[mn] * (1.0 - scala_mid) + scala_mid * (energia - pc[mn])) / (1.0 + scala_mid);
+        o[mn] = pc[mn];
+        o[md] = m;
+        o[mx] = energia - pc[mn] - m;
+    }
+    return o;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn sviluppa(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= p.larghezza || id.y >= p.righe { return; }
@@ -324,6 +378,7 @@ fn sviluppa(@builtin(global_invocation_id) id: vec3u) {
     }
     rgb = saturazione_e_vividezza(rgb, p.saturazione, p.vividezza);
     rgb = luminosita(punto_nero(rgb));
+    if p.vista == 1u { rgb = vista_sigmoide(rgb); }
     uscita[i] = rgb.x;
     uscita[i + 1u] = rgb.y;
     uscita[i + 2u] = rgb.z;

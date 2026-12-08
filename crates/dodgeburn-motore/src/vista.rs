@@ -23,11 +23,30 @@ impl Vista {
     }
 }
 
+/// Per lo shader: 0 passthrough, 1 sigmoide, con i cinque parametri della curva (bianco, esposizione della carta,
+/// nebbia, potenza del film, potenza della carta; zeri per il passthrough). Lo shader fa lo stesso calcolo di `applica`.
+pub(crate) fn per_la_gpu(v: Vista) -> (u32, [f32; 5]) {
+    match v {
+        Vista::Passthrough => (0, [0.0; 5]),
+        Vista::Sigmoide => {
+            let s = sigmoide();
+            (
+                1,
+                [
+                    s.bianco as f32,
+                    s.esposizione_carta as f32,
+                    s.nebbia as f32,
+                    s.potenza_film as f32,
+                    s.potenza_carta as f32,
+                ],
+            )
+        }
+    }
+}
+
 const GRIGIO: f64 = 0.1845;
 const VOCI: usize = 4096;
 
-// i cinque parametri della curva servono solo alla versione esatta delle prove
-#[cfg_attr(not(test), allow(dead_code))]
 struct Sigmoide {
     bianco: f64,
     esposizione_carta: f64,
