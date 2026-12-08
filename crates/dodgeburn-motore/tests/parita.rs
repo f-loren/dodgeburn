@@ -32,6 +32,7 @@ fn foto() -> Immagine {
         rgb,
         avviso: None,
         vista: dodgeburn_motore::vista::Vista::Passthrough,
+        bianco: None,
     }
 }
 

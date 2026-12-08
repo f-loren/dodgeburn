@@ -92,6 +92,8 @@ struct Corrente {
     salva: bool,
     /// indice nella striscia
     indice: usize,
+    /// i kelvin al centro del cursore Temperatura per la foto corrente
+    centro: f32,
 }
 
 /// La finestra e quello che c'è dietro: cursori, foto corrente, cartella.
@@ -178,6 +180,7 @@ impl Sessione {
                 percorso: None,
                 salva: false,
                 indice,
+                centro: dodgeburn_motore::bianco::CENTRO_DI_SERIE,
             }),
             salvataggio: slint::Timer::default(),
             in_arrivo: RefCell::new(None),
@@ -201,11 +204,15 @@ impl Sessione {
 
     /// Mette la foto aperta al posto della precedente: cursori dalla sua ricetta, nuovo sviluppo.
     fn installa(self: &Rc<Self>, a: Apertura, avviso: Option<&'static str>) {
+        let centro = a.sviluppo.centro();
         for m in self.modelli.iter() {
             for i in 0..m.row_count() {
                 let mut p = m.row_data(i).unwrap();
-                p.valore =
-                    sviluppo::valore_cursore(&a.iniziale, &p.etichetta).clamp(p.minimo, p.massimo);
+                p.valore = sviluppo::valore_cursore(centro, &a.iniziale, &p.etichetta)
+                    .clamp(p.minimo, p.massimo);
+                if p.etichetta == "Temperatura" {
+                    p.predefinito = centro;
+                }
                 m.set_row_data(i, p);
             }
         }
@@ -236,6 +243,7 @@ impl Sessione {
             c.lavoratore = Some(lavoratore);
             c.percorso = Some(a.percorso);
             c.salva = a.salva;
+            c.centro = centro;
         }
         self.segna_selezionata();
         self.mostra();
@@ -256,8 +264,9 @@ impl Sessione {
     }
 
     fn mostra(&self) {
-        if let Some(l) = &self.corrente.borrow().lavoratore {
-            l.chiedi(sviluppo::regolazioni(&*self.modelli));
+        let c = self.corrente.borrow();
+        if let Some(l) = &c.lavoratore {
+            l.chiedi(sviluppo::regolazioni(c.centro, &*self.modelli));
         }
     }
 
@@ -301,7 +310,7 @@ impl Sessione {
     /// Scrive la ricetta di `percorso` con i valori dei cursori, in secondo piano o subito.
     fn scrivi(&self, percorso: PathBuf, in_secondo_piano: bool) {
         let ricetta = Ricetta {
-            regolazioni: sviluppo::regolazioni(&*self.modelli),
+            regolazioni: sviluppo::regolazioni(self.corrente.borrow().centro, &*self.modelli),
         };
         let indice = self.corrente.borrow().indice;
         let finestra = self.ui.clone();

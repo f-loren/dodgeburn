@@ -4,7 +4,7 @@
 //! shortcut: solo RAW a tre colori (Bayer RGB e X-Trans); niente compensazione per la conservazione delle luci
 //! (`compensate_hilite_pres` di darktable vale zero con il ritaglio di serie).
 
-use crate::colore::{Mat3, REC2020_A_XYZ};
+use crate::bianco::Bianco;
 use crate::immagine::Immagine;
 use crate::vista::Vista;
 use crate::{Errore, errore};
@@ -12,7 +12,6 @@ use image::{DynamicImage, ImageBuffer, Rgb as Px, metadata::Orientation};
 use rawler::decoders::RawDecodeParams;
 use rawler::imgop::chromatic_adaption::adapt_bradford;
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
-use rawler::imgop::matrix::{multiply, normalize, pseudo_inverse};
 use rawler::imgop::xyz::Illuminant;
 use rawler::rawsource::RawSource;
 use std::path::Path;
@@ -53,12 +52,6 @@ fn bilanciamento(wb: [f32; 4]) -> [f32; 3] {
         return [1.0; 3];
     }
     [wb[0] / wb[1], 1.0, wb[2] / wb[1]]
-}
-
-/// Dal colore della fotocamera (già bilanciato) a Rec. 2020 lineare: come fa rawler per sRGB, con le primarie nostre.
-fn camera_a_rec2020(xyz_a_camera: [[f32; 3]; 3]) -> Mat3 {
-    let rec2020_a_camera = normalize(multiply(&xyz_a_camera, &REC2020_A_XYZ));
-    pseudo_inverse(rec2020_a_camera)
 }
 
 /// Quel che serve per le prove di colore: chi ha scattato e il bianco scritto nel file.
@@ -140,8 +133,9 @@ pub fn apri(percorso: &Path) -> Result<Immagine, Errore> {
     if illuminante != Illuminant::D65 {
         xyz_a_camera = adapt_bradford(&illuminante, &Illuminant::D65, &xyz_a_camera);
     }
-    let m = camera_a_rec2020(xyz_a_camera);
     let wb = bilanciamento(raw.wb_coeffs);
+    let bianco = Bianco::nuovo(xyz_a_camera, wb);
+    let m = bianco.camera_a_rec2020;
     let compensazione = metadati
         .exif
         .exposure_bias
@@ -192,6 +186,8 @@ pub fn apri(percorso: &Path) -> Result<Immagine, Errore> {
         rgb,
         avviso,
         vista: Vista::Sigmoide,
+        // senza una luce che torni con la matrice il cursore resta relativo, come per i JPEG
+        bianco: bianco.di_partenza.is_some().then_some(bianco),
     })
 }
 
@@ -263,7 +259,7 @@ mod prove {
     fn il_neutro_della_fotocamera_diventa_un_grigio() {
         // una matrice XYZ→camera qualsiasi (da una D610) con le righe normalizzate: [1,1,1] va in [1,1,1]
         let xyz_a_camera = [[0.8, -0.1, -0.1], [-0.5, 1.2, 0.3], [0.0, 0.2, 0.7]];
-        let m = camera_a_rec2020(xyz_a_camera);
+        let m = Bianco::nuovo(xyz_a_camera, [2.0, 1.0, 1.5]).camera_a_rec2020;
         let g = per(&m, [1.0; 3]);
         assert!(g.iter().all(|v| (v - 1.0).abs() < 1e-4), "{g:?}");
     }
