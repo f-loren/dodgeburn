@@ -1,0 +1,291 @@
+// Schermata 06, Ritaglia e raddrizza (DESIGN.md §5): la foto intera, girata dell'angolo e dei quarti di giro,
+// sotto un riquadro dritto con terzi e maniglie; sopra la barra di contesto, sotto le misure e il cursore Angolo.
+// La foto sta tutta nello spazio fra le barre (R42): i comandi non la coprono.
+import { Tema } from "tema.slint";
+import { Vetro, Icona, Cursore, Pulsante, PulsanteIcona, MenuAComparsa, Parametro } from "componenti.slint";
+
+// Lo stato dello strumento: lo scrive e lo legge Rust (`ritaglia.rs`). Le misure della foto sono in pixel
+// dell'anteprima; il riquadro è dritto, con il centro in coordinate della foto e i lati nel verso che si vede.
+export global Ritagliatore {
+    in property <float> foto-l;
+    in property <float> foto-a;
+    in property <float> cx;
+    in property <float> cy;
+    in property <float> w;
+    in property <float> h;
+    // seno, coseno e gradi con cui la foto gira (angolo e quarti di giro, in senso orario)
+    in property <float> seno: 0;
+    in property <float> coseno: 1;
+    in property <float> rotazione: 0;
+    in property <Parametro> angolo: { etichetta: "Angolo", minimo: -45, massimo: 45, passo: 0.1, testo: "0°" };
+    in property <string> rapporto: "Libero";
+    in property <int> voce: 0;
+    in property <string> misure;
+    in property <[string]> voci: ["Libero", "Originale", "1 : 1", "5 : 4", "4 : 3", "3 : 2", "16 : 9"];
+    callback strumento-scelto(/* 0 Regola, 1 Ritaglia, 2 Ripara */ int);
+    callback inizio(/* maniglia */ int);
+    // scostamento dal punto premuto, in pixel dell'anteprima, nel verso del riquadro
+    callback trascina(/* maniglia */ int, /* dx */ float, /* dy */ float);
+    callback tasto(/* dx */ float, /* dy */ float, /* ridimensiona */ bool);
+    callback angolo-cambiato(float);
+    callback scegli-rapporto(int);
+    callback scambia();
+    callback ruota();
+    callback ripristina();
+}
+
+// Lo spazio della foto: foto girata, velo, riquadro, griglia e maniglie.
+component Riquadro inherits Rectangle {
+    in property <image> foto;
+    // griglia fitta (mentre si raddrizza)
+    in property <bool> fitta: false;
+    callback fine();
+    clip: true;
+
+    // La foto girata deve starci tutta: la scala si adatta al suo ingombro.
+    private property <float> c: Math.abs(Ritagliatore.coseno);
+    private property <float> s: Math.abs(Ritagliatore.seno);
+    private property <float> ingombro-l: Ritagliatore.foto-l * root.c + Ritagliatore.foto-a * root.s;
+    private property <float> ingombro-a: Ritagliatore.foto-l * root.s + Ritagliatore.foto-a * root.c;
+    // pixel di schermo per pixel dell'anteprima
+    out property <float> scala: max(0.0001, min(root.width / 1px / max(root.ingombro-l, 1), root.height / 1px / max(root.ingombro-a, 1)));
+    // il centro del riquadro: dal centro della foto, girato come la foto
+    private property <float> dx: Ritagliatore.cx - Ritagliatore.foto-l / 2;
+    private property <float> dy: Ritagliatore.cy - Ritagliatore.foto-a / 2;
+    out property <length> rl: Ritagliatore.w * root.scala * 1px;
+    out property <length> ra: Ritagliatore.h * root.scala * 1px;
+    out property <length> rx: root.width / 2 + (Ritagliatore.coseno * root.dx - Ritagliatore.seno * root.dy) * root.scala * 1px - root.rl / 2;
+    out property <length> ry: root.height / 2 + (Ritagliatore.seno * root.dx + Ritagliatore.coseno * root.dy) * root.scala * 1px - root.ra / 2;
+
+    // L'afferrare: gli otto punti intorno al riquadro (0 in alto a sinistra, in senso orario) e 8 per spostarlo.
+    pure function presa(x: length, y: length) -> int {
+        let g = Tema.presa / 1px;
+        let px = (x - root.rx) / 1px;
+        let py = (y - root.ry) / 1px;
+        let l = root.rl / 1px;
+        let a = root.ra / 1px;
+        if px < -g || px > l + g || py < -g || py > a + g { return -1; }
+        let vicino-sx = Math.abs(px) <= g && Math.abs(px) <= Math.abs(px - l);
+        let vicino-dx = !vicino-sx && Math.abs(px - l) <= g;
+        let vicino-su = Math.abs(py) <= g && Math.abs(py) <= Math.abs(py - a);
+        let vicino-giu = !vicino-su && Math.abs(py - a) <= g;
+        if vicino-su && vicino-sx { return 0; }
+        if vicino-su && vicino-dx { return 2; }
+        if vicino-giu && vicino-dx { return 4; }
+        if vicino-giu && vicino-sx { return 6; }
+        if vicino-su { return 1; }
+        if vicino-giu { return 5; }
+        if vicino-dx { return 3; }
+        if vicino-sx { return 7; }
+        8
+    }
+    pure function cursore(m: int) -> MouseCursor {
+        if m == 0 || m == 4 { return MouseCursor.nwse-resize; }
+        if m == 2 || m == 6 { return MouseCursor.nesw-resize; }
+        if m == 1 || m == 5 { return MouseCursor.ns-resize; }
+        if m == 3 || m == 7 { return MouseCursor.ew-resize; }
+        if m == 8 { return MouseCursor.move; }
+        MouseCursor.default
+    }
+
+    Image {
+        source: root.foto;
+        width: Ritagliatore.foto-l * root.scala * 1px;
+        height: Ritagliatore.foto-a * root.scala * 1px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        image-fit: fill;
+        transform-rotation: Ritagliatore.rotazione * 1deg;
+        accessible-role: image;
+        accessible-label: "Foto da ritagliare";
+    }
+    // velo fuori dal riquadro
+    Rectangle { x: 0px; y: 0px; width: parent.width; height: max(0px, root.ry); background: Tema.velo-ritaglio; }
+    Rectangle { x: 0px; y: root.ry + root.ra; width: parent.width; height: max(0px, parent.height - self.y); background: Tema.velo-ritaglio; }
+    Rectangle { x: 0px; y: root.ry; width: max(0px, root.rx); height: root.ra; background: Tema.velo-ritaglio; }
+    Rectangle { x: root.rx + root.rl; y: root.ry; width: max(0px, parent.width - self.x); height: root.ra; background: Tema.velo-ritaglio; }
+    // filo e griglia: terzi sempre, dodicesimi mentre si raddrizza
+    Rectangle {
+        x: root.rx; y: root.ry; width: root.rl; height: root.ra;
+        border-width: 1px;
+        border-color: Tema.bordo-riquadro;
+    }
+    for i in 2: Rectangle { x: root.rx + root.rl * (i + 1) / 3; y: root.ry; width: 1px; height: root.ra; background: Tema.griglia; }
+    for i in 2: Rectangle { x: root.rx; y: root.ry + root.ra * (i + 1) / 3; width: root.rl; height: 1px; background: Tema.griglia; }
+    if root.fitta: Rectangle {
+        x: root.rx; y: root.ry; width: root.rl; height: root.ra;
+        for i in 11: Rectangle { x: root.rl * (i + 1) / 12; y: 0px; width: 1px; height: root.ra; background: Tema.griglia; opacity: 0.5; }
+        for i in 11: Rectangle { x: 0px; y: root.ra * (i + 1) / 12; width: root.rl; height: 1px; background: Tema.griglia; opacity: 0.5; }
+    }
+    // maniglie: gli angoli a «L» fuori dal filo, i bordi a barretta
+    for k in [{ sx: -1, sy: -1 }, { sx: 1, sy: -1 }, { sx: -1, sy: 1 }, { sx: 1, sy: 1 }]: Rectangle {
+        x: root.rx; y: root.ry; width: root.rl; height: root.ra;
+        Rectangle {
+            x: k.sx < 0 ? -3px : parent.width - 15px;
+            y: k.sy < 0 ? -3px : parent.height;
+            width: 18px; height: 3px;
+            background: Tema.accento-linea;
+        }
+        Rectangle {
+            x: k.sx < 0 ? -3px : parent.width;
+            y: k.sy < 0 ? -3px : parent.height - 15px;
+            width: 3px; height: 18px;
+            background: Tema.accento-linea;
+        }
+    }
+    Rectangle {
+        x: root.rx; y: root.ry; width: root.rl; height: root.ra;
+        Rectangle { x: (parent.width - self.width) / 2; y: -3px; width: 24px; height: 3px; background: Tema.accento-linea; }
+        Rectangle { x: (parent.width - self.width) / 2; y: parent.height; width: 24px; height: 3px; background: Tema.accento-linea; }
+        Rectangle { x: -3px; y: (parent.height - self.height) / 2; width: 3px; height: 24px; background: Tema.accento-linea; }
+        Rectangle { x: parent.width; y: (parent.height - self.height) / 2; width: 3px; height: 24px; background: Tema.accento-linea; }
+    }
+
+    // Tutti i gesti passano da qui, da un'area che non si muove: un'area che segue il riquadro falserebbe lo
+    // scostamento mentre lo si trascina. Frecce: sposta di un pixel (10 con Maiusc); Maiusc+frecce: ridimensiona.
+    fs := FocusScope {
+        accessible-role: groupbox;
+        accessible-label: "Riquadro di ritaglio";
+        accessible-description: "Frecce per spostarlo, Maiusc e frecce per ridimensionarlo, Invio per finire";
+        key-pressed(e) => {
+            let passo = (e.modifiers.shift ? 10.0 : 1.0) / root.scala;
+            if e.text == Key.Return { root.fine(); return accept; }
+            if e.text == Key.LeftArrow { Ritagliatore.tasto(-passo, 0, e.modifiers.shift); return accept; }
+            if e.text == Key.RightArrow { Ritagliatore.tasto(passo, 0, e.modifiers.shift); return accept; }
+            if e.text == Key.UpArrow { Ritagliatore.tasto(0, -passo, e.modifiers.shift); return accept; }
+            if e.text == Key.DownArrow { Ritagliatore.tasto(0, passo, e.modifiers.shift); return accept; }
+            reject
+        }
+        area := TouchArea {
+            // la maniglia afferrata, per tutto il gesto
+            property <int> modo: -1;
+            mouse-cursor: root.cursore(self.pressed ? self.modo : root.presa(self.mouse-x, self.mouse-y));
+            pointer-event(e) => {
+                if e.button != PointerEventButton.left { return; }
+                if e.kind == PointerEventKind.down {
+                    fs.focus();
+                    self.modo = root.presa(self.mouse-x, self.mouse-y);
+                    if self.modo >= 0 { Ritagliatore.inizio(self.modo); }
+                } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                    self.modo = -1;
+                }
+            }
+            moved => {
+                if self.pressed && self.modo >= 0 {
+                    Ritagliatore.trascina(self.modo, (self.mouse-x - self.pressed-x) / 1px / root.scala, (self.mouse-y - self.pressed-y) / 1px / root.scala);
+                }
+            }
+        }
+    }
+}
+
+export component SchermataRitaglio inherits Rectangle {
+    in property <image> foto;
+    in-out property <int> strumento;
+    // barra stretta: la barra di contesto perde l'etichetta
+    in property <bool> stretta: false;
+    private property <length> sopra: Tema.altezza-contesto + Tema.distanza;
+    // misure (16 px), un respiro (4 px), pannello dell'angolo (64 px) e uno spazio sopra (8 px)
+    private property <length> sotto: 16px + 4px + 64px + Tema.distanza;
+
+    Riquadro {
+        x: 0px;
+        y: root.sopra;
+        width: parent.width;
+        height: parent.height - root.sopra - root.sotto;
+        foto: root.foto;
+        fitta: angolo.premuto;
+        fine => { root.strumento = 0; }
+    }
+
+    // barra di contesto (DESIGN.md §5): le opzioni dello strumento e solo quelle
+    Vetro {
+        x: (parent.width - self.width) / 2;
+        y: 0px;
+        width: min(parent.width, contesto.preferred-width);
+        height: Tema.altezza-contesto;
+        border-radius: Tema.r-barra;
+        accessible-role: groupbox;
+        accessible-label: "Opzioni del ritaglio";
+        contesto := HorizontalLayout {
+            padding-left: Tema.margine;
+            padding-right: 8px;
+            spacing: 8px;
+            if !root.stretta: Text {
+                text: "Ritaglia";
+                color: Tema.testo;
+                font-weight: Tema.peso-titolo;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            MenuAComparsa {
+                width: 112px;
+                height: Tema.riga;
+                y: (parent.height - self.height) / 2;
+                testo: Ritagliatore.rapporto;
+                nome: "Rapporto";
+                freccia: @image-url("../assets/icone/chevron-down.svg");
+                segno: @image-url("../assets/icone/check.svg");
+                voci: Ritagliatore.voci;
+                scelta: Ritagliatore.voce;
+                scelta-fatta(i) => { Ritagliatore.scegli-rapporto(i); }
+            }
+            PulsanteIcona {
+                icona: @image-url("../assets/icone/ratio.svg");
+                nome: "Scambia orizzontale e verticale";
+                y: (parent.height - self.height) / 2;
+                premuto => { Ritagliatore.scambia(); }
+            }
+            Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
+            PulsanteIcona {
+                icona: @image-url("../assets/icone/rotate-cw.svg");
+                nome: "Ruota di 90 gradi";
+                y: (parent.height - self.height) / 2;
+                premuto => { Ritagliatore.ruota(); }
+            }
+            Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
+            Pulsante {
+                testo: "Ripristina";
+                stile: 2;
+                y: (parent.height - self.height) / 2;
+                premuto => { Ritagliatore.ripristina(); }
+            }
+            Pulsante {
+                testo: "Fine";
+                stile: 1;
+                y: (parent.height - self.height) / 2;
+                premuto => { root.strumento = 0; }
+            }
+        }
+    }
+
+    Text {
+        x: 0px;
+        y: parent.height - 64px - 4px - 16px;
+        width: parent.width;
+        height: 16px;
+        text: Ritagliatore.misure;
+        color: Tema.testo-2;
+        font-size: Tema.corpo-s;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    Vetro {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height;
+        width: min(parent.width, 460px);
+        height: 64px;
+        border-radius: Tema.r-barra;
+        accessible-role: groupbox;
+        accessible-label: "Raddrizza";
+        angolo := Cursore {
+            x: 18px;
+            y: (parent.height - self.height) / 2;
+            width: parent.width - 36px;
+            centrato: true;
+            p: Ritagliatore.angolo;
+            cambiato(v) => { Ritagliatore.angolo-cambiato(v); }
+        }
+    }
+}

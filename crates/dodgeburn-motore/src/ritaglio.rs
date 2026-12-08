@@ -180,7 +180,7 @@ impl Ritaglio {
     /// Da un punto dell'uscita (centrato, in pixel d'uscita) al punto della foto, rispetto al centro del
     /// ritaglio: due passi, i quarti in modo esatto e poi l'angolo. Matrice 2×2 per riga: [m00 m01 m10 m11].
     /// Con angolo zero i quarti restano permutazioni esatte, senza `sin` e `cos` di π/2.
-    fn matrice(&self) -> [f32; 4] {
+    pub fn matrice(&self) -> [f32; 4] {
         // inverso di `quarti` giri orari di 90°: (x, y) → (y, −x) a ogni giro
         let mut q = [1.0f32, 0.0, 0.0, 1.0];
         for _ in 0..self.quarti {

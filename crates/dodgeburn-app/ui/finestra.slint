@@ -1,10 +1,11 @@
 import { Tema } from "tema.slint";
 import { Voce, Parametro, Vetro, Icona, Cursore, Pulsante, PulsanteIcona, Segmenti, MenuAComparsa } from "componenti.slint";
+import { SchermataRitaglio, Ritagliatore } from "ritaglia.slint";
 import "../assets/fonts/Inter-Regular.ttf";
 import "../assets/fonts/Inter-Medium.ttf";
 import "../assets/fonts/Inter-SemiBold.ttf";
 
-export { Parametro }
+export { Parametro, Ritagliatore }
 
 export struct Livello {
     nome: string,
@@ -201,6 +202,7 @@ export component Finestra inherits Window {
     in property <string> fusione: "Normale";
     in property <string> nome-livello: "Sviluppo";
     in-out property <int> strumento: 0;
+    changed strumento => { Ritagliatore.strumento-scelto(root.strumento); }
     // Tab nasconde i pannelli e li rimostra.
     in-out property <bool> alterna: false;
     out property <length> scorrimento-regolazioni: fl.content-y;
@@ -254,6 +256,7 @@ export component Finestra inherits Window {
 
     // La foto intera fra barra, striscia e pannelli
     Image {
+        visible: root.strumento != 1;
         x: root.sinistra;
         y: 2 * Tema.distanza + Tema.altezza-barra;
         width: root.l-barra;
@@ -262,6 +265,18 @@ export component Finestra inherits Window {
         image-fit: contain;
         accessible-role: image;
         accessible-label: "Foto aperta";
+    }
+
+    // Ritaglia: al posto della foto, la foto girata sotto il riquadro, con la sua barra di contesto e l'angolo
+    SchermataRitaglio {
+        visible: root.strumento == 1;
+        x: root.sinistra;
+        y: 2 * Tema.distanza + Tema.altezza-barra;
+        width: root.l-barra;
+        height: parent.height - self.y - 2 * Tema.distanza - Tema.altezza-striscia;
+        foto: root.foto;
+        stretta: root.barra-stretta;
+        strumento <=> root.strumento;
     }
 
     // Sinistra: livelli

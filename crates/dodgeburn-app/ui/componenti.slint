@@ -41,6 +41,10 @@ export component Icona inherits Image {
 export component Cursore inherits FocusScope {
     in property <Parametro> p;
     in property <bool> abilitato: true;
+    /// etichetta e valore al centro, uno accanto all'altro (il cursore Angolo del ritaglio)
+    in property <bool> centrato: false;
+    /// vero mentre lo si trascina
+    out property <bool> premuto: ta.pressed;
     callback cambiato(float);
 
     private property <float> corsa: max(root.p.massimo - root.p.minimo, 0.000001);
@@ -74,15 +78,19 @@ export component Cursore inherits FocusScope {
         opacity: root.abilitato ? 1 : 0.42;
         Text {
             x: 0; y: 3px; height: 18px;
+            width: root.centrato ? parent.width / 2 - 4px : self.preferred-width;
             text: root.p.etichetta;
             color: Tema.testo-2;
             font-size: Tema.corpo;
+            horizontal-alignment: root.centrato ? right : left;
             vertical-alignment: center;
         }
         Text {
-            y: 3px; height: 18px; width: parent.width;
+            x: root.centrato ? parent.width / 2 + 4px : 0px;
+            y: 3px; height: 18px;
+            width: root.centrato ? parent.width / 2 - 4px : parent.width;
             text: root.p.testo;
-            horizontal-alignment: right;
+            horizontal-alignment: root.centrato ? left : right;
             vertical-alignment: center;
             color: root.a-zero ? Tema.testo-3 : Tema.testo;
             font-size: Tema.corpo;
@@ -117,7 +125,7 @@ export component Cursore inherits FocusScope {
             border-width: root.has-focus ? 2px : 0px;
             border-color: Tema.accento-linea;
         }
-        TouchArea {
+        ta := TouchArea {
             y: 18px;
             height: parent.height - 18px;
             changed pressed => { if self.pressed { root.focus(); root.cambiato(root.da-x(self.mouse-x)); } }
@@ -211,22 +219,69 @@ export component Segmenti inherits Rectangle {
     }
 }
 
-// Menu a comparsa chiuso: il valore e la freccia. L'apertura arriva con i menu veri.
+// Menu a comparsa: il valore e la freccia; con `voci` si apre sotto di sé, con la voce scelta segnata.
 export component MenuAComparsa inherits Rectangle {
     in property <string> testo;
     in property <string> nome;
     in property <image> freccia;
+    in property <[string]> voci;
+    in property <int> scelta: -1;
+    in property <image> segno;
+    callback scelta-fatta(int);
     height: 24px;
     border-radius: Tema.r-controllo;
     background: Tema.campo;
     accessible-role: combobox;
     accessible-label: root.nome;
     accessible-value: root.testo;
+    accessible-action-default => { if root.voci.length > 0 { menu.show(); } }
     HorizontalLayout {
         padding-left: 9px;
         padding-right: 6px;
         Text { text: root.testo; color: Tema.testo; font-size: Tema.corpo; vertical-alignment: center; }
         Rectangle { }
         Icona { icona: root.freccia; width: 14px; height: 14px; y: (parent.height - self.height) / 2; }
+    }
+    if root.voci.length > 0: TouchArea { clicked => { menu.show(); } }
+    menu := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: max(root.width, 150px);
+        height: root.voci.length * Tema.riga + 10px;
+        Vetro {
+            pieno: true;
+            border-radius: Tema.r-menu;
+            VerticalLayout {
+                padding: 5px;
+                accessible-role: list;
+                accessible-label: root.nome;
+                for v[i] in root.voci: Rectangle {
+                    height: Tema.riga;
+                    border-radius: 5px;
+                    background: voce.has-hover ? Tema.accento : transparent;
+                    accessible-role: list-item;
+                    accessible-label: v;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: i == root.scelta;
+                    accessible-action-default => { root.scelta-fatta(i); menu.close(); }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 10px;
+                        spacing: 9px;
+                        Rectangle {
+                            width: 16px;
+                            if i == root.scelta: Icona { icona: root.segno; colore: voce.has-hover ? Tema.su-accento : Tema.testo-2; y: (parent.height - self.height) / 2; }
+                        }
+                        Text {
+                            text: v;
+                            color: voce.has-hover ? Tema.su-accento : Tema.testo;
+                            font-size: Tema.corpo;
+                            vertical-alignment: center;
+                        }
+                    }
+                    voce := TouchArea { clicked => { root.scelta-fatta(i); menu.close(); } }
+                }
+            }
+        }
     }
 }
