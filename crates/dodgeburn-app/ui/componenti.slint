@@ -182,7 +182,6 @@ export component Segmenti inherits Rectangle {
     in-out property <int> scelta;
     /// senza i nomi, per le barre strette (restano nel nome accessibile)
     in property <bool> solo-icone: false;
-    callback scelto(int);
     height: Tema.riga + 4px;
     border-radius: Tema.r-controllo + 2px;
     background: Tema.campo;
@@ -199,7 +198,7 @@ export component Segmenti inherits Rectangle {
             accessible-role: tab;
             accessible-label: v.testo;
             accessible-checked: root.scelta == i;
-            accessible-action-default => { root.scelto(i); }
+            accessible-action-default => { root.scelta = i; }
             HorizontalLayout {
                 padding-left: root.solo-icone ? 10px : 9px;
                 padding-right: root.solo-icone ? 10px : 11px;
@@ -214,7 +213,7 @@ export component Segmenti inherits Rectangle {
                     vertical-alignment: center;
                 }
             }
-            TouchArea { clicked => { root.scelto(i); } }
+            TouchArea { clicked => { root.scelta = i; } }
         }
     }
 }
