@@ -9,3 +9,4 @@
 - 2026-12-07 · motore dei livelli: documento, fusioni W3C, composizione su GPU, prova C3/L2 · livello 2 proposto → 1 usato (Sonnet senza advisor) · nessuna · PR aperta · non misurato
 - 2026-12-08 · maschere nel motore: pennello, sfumatura lineare e radiale (maschere.rs), maschera per livello su CPU e GPU · livello 1 (Sonnet) → 1 · nessuna · PR aperta · non misurato
 - 2026-12-08 · ritaglio e raddrizzatura nel motore (CPU e GPU) · livello 1 (Sonnet) → 1 · nessuna · PR aperta · non misurato
+- 2026-12-08 · finestra «Apri cartella» (rfd) e cassetto dei Livelli sotto 1100 px · livello 1 (Sonnet) → 1 · nessuna · PR aperta, 5 prove nuove verdi nel cloud (lavapipe); dialogo di sistema non provato su Mac né Windows · non misurato
