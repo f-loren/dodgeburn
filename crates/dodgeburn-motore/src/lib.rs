@@ -8,6 +8,7 @@ pub mod composizione;
 pub mod exif;
 pub mod gpu;
 pub mod immagine;
+pub mod istogramma;
 mod jpeg;
 pub mod livelli;
 pub mod maschere;
@@ -48,6 +49,8 @@ pub struct Motore {
     sviluppo: std::sync::OnceLock<wgpu::ComputePipeline>,
     /// La pipeline di `compone` (composizione dei livelli).
     composizione: std::sync::OnceLock<wgpu::ComputePipeline>,
+    /// La pipeline del conteggio dell'istogramma (`istogramma.rs`).
+    istogramma: std::sync::OnceLock<wgpu::ComputePipeline>,
 }
 
 const SHADER: &str = "
@@ -85,6 +88,7 @@ impl Motore {
             queue,
             sviluppo: Default::default(),
             composizione: Default::default(),
+            istogramma: Default::default(),
         })
     }
 
