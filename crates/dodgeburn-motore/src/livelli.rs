@@ -280,6 +280,7 @@ mod prove {
             altezza: a,
             rgb: vec![v; (l * a * 3) as usize],
             avviso: None,
+            vista: crate::vista::Vista::Passthrough,
         }
     }
 
@@ -350,6 +351,7 @@ mod prove {
             altezza: 1,
             rgb: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             avviso: None,
+            vista: crate::vista::Vista::Passthrough,
         };
         let mut d = Documento::nuovo(grigio(2, 2, 0.5));
         let mut p = Pixel::centrata(Arc::new(img), &d.fondo);
