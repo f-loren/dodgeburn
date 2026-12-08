@@ -39,6 +39,15 @@ fn esegui() -> Result<(), Errore> {
             println!("{} {} {}x{} bianco {:?}", i.marca, i.modello, i.larghezza, i.altezza, i.bianco);
             Ok(())
         }
+        // la luce che la fotocamera ha scelto come neutra (kelvin e Duv), per controllare il bianco dei RAW
+        ["raw", "luce", file] => {
+            let img = immagine::apri(Path::new(file))?;
+            match img.bianco.and_then(|b| b.di_partenza) {
+                Some((k, duv)) => println!("{k:.0} K, Duv {duv:+.4}"),
+                None => println!("nessuna luce: i coefficienti non tornano con la matrice"),
+            }
+            Ok(())
+        }
         ["raw", "sviluppa", file, dest, ev @ ..] => {
             let mut img = immagine::apri(Path::new(file))?;
             if let [ev] = ev {

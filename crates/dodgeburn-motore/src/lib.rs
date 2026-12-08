@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+pub mod bianco;
 pub mod colore;
 pub mod exif;
 pub mod gpu;

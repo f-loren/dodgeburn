@@ -36,6 +36,7 @@ fn foto_di(l: usize, a: usize) -> Immagine {
         rgb,
         avviso: None,
         vista: dodgeburn_motore::vista::Vista::Passthrough,
+        bianco: None,
     }
 }
 
