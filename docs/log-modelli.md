@@ -5,3 +5,4 @@
 - 2026-12-03 · schermata 01: tema, componenti, finestra statica · livello 1 (Sonnet) → 1 · nessuna · PR aperta · non misurato
 - 2026-12-03 · motore: colore e regolazioni di riferimento su CPU · livello 1 (Sonnet) → 1 · nessuna · PR aperta · non misurato
 - 2026-12-07 · EXIF letti, metadati in esportazione (JPEG, PNG, TIFF) e jpegli · livello 1 (Sonnet) → 1 · nessuna · PR aperta · non misurato
+- 2026-12-08 · ritaglio e raddrizzatura nel motore (CPU e GPU) · livello 1 (Sonnet) → 1 · nessuna · PR aperta · non misurato
