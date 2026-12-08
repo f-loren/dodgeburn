@@ -100,6 +100,16 @@ impl Motore {
                     .collect::<Vec<u8>>(),
             ))
         };
+        // le maschere si preparano una volta sola, qui: i piani delle parti geometriche vanno alla GPU a bande come la
+        // foto, le parti di luminanza e di colore si valutano nello shader su ciò che sta sotto
+        let compilate: Vec<(Vec<Vec<f32>>, Vec<u32>)> = livelli
+            .iter()
+            .map(|x| {
+                x.maschera
+                    .as_ref()
+                    .map_or_else(Default::default, |m| m.per_gpu(l, a))
+            })
+            .collect();
         let mut strati = Vec::new();
         for liv in &livelli {
             let (tipo, vista, m, (lw, la)) = match &liv.contenuto {
@@ -119,23 +129,25 @@ impl Motore {
                     )
                 }
             };
+            let (con_maschera, inverti, parti) = match &liv.maschera {
+                Some(m) => (1, u32::from(m.inverti), &compilate[strati.len()].1[..]),
+                None => (0, 0, &[][..]),
+            };
             let parole: Vec<u32> = [tipo, liv.fusione.codice(), liv.opacita.to_bits(), lw, la]
                 .into_iter()
                 .chain(m.map(f32::to_bits))
-                .chain([u32::from(liv.maschera.is_some())])
+                .chain([con_maschera, inverti, (parti.len() / 8) as u32])
+                .chain(parti.iter().copied())
                 .collect();
-            let b = buffer(parole.len() as u64 * 4, dal_cpu);
+            // l'array finale dello shader vuole almeno un elemento anche quando le parti sono zero
+            let b = buffer(parole.len().max(14 + 8) as u64 * 4, dal_cpu);
             self.queue.write_buffer(&b, 0, &byte(&parole));
             strati.push((b, vista.create_view(&Default::default())));
         }
 
-        // i piani delle maschere si calcolano una volta sola, qui, e vanno alla GPU a bande come la foto
-        let piani: Vec<Option<Vec<f32>>> = livelli
-            .iter()
-            .map(|x| x.maschera.as_ref().map(|m| m.rasterizza(l, a)))
-            .collect();
-
-        let righe_per_banda = ((tetto / (l as u64 * 12)) as usize).clamp(1, a);
+        // un buffer di piani ha un tetto come gli altri: più piani, meno righe per banda
+        let piani_al_piu = compilate.iter().map(|c| c.0.len()).fold(3, usize::max);
+        let righe_per_banda = ((tetto / (l as u64 * 4 * piani_al_piu as u64)) as usize).clamp(1, a);
         let tutto = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
@@ -155,7 +167,9 @@ impl Motore {
             self.queue.write_buffer(&sotto, 0, &byte(&banda));
 
             let mut enc = self.device.create_command_encoder(&Default::default());
-            for ((liv, (b_strato, vista)), piano) in livelli.iter().zip(&strati).zip(&piani) {
+            for ((liv, (b_strato, vista)), (piani, _)) in
+                livelli.iter().zip(&strati).zip(&compilate)
+            {
                 let neutra = Default::default();
                 let r = match &liv.contenuto {
                     Contenuto::Regolazione(r) => r,
@@ -219,16 +233,15 @@ impl Motore {
                         })
                         .collect(),
                 );
-                let b_maschera = buffer(
-                    piano.as_ref().map_or(4, |_| (l * righe) as u64 * 4),
-                    dal_cpu,
-                );
-                if let Some(piano) = piano {
+                // i piani della banda uno dopo l'altro, ciascuno di `l × righe` valori
+                let b_maschera = buffer(((l * righe * piani.len()).max(1)) as u64 * 4, dal_cpu);
+                for (k, piano) in piani.iter().enumerate() {
                     let banda: Vec<u32> = piano[y0 * l..(y0 + righe) * l]
                         .iter()
                         .map(|v| v.to_bits())
                         .collect();
-                    self.queue.write_buffer(&b_maschera, 0, &byte(&banda));
+                    self.queue
+                        .write_buffer(&b_maschera, (k * l * righe) as u64 * 4, &byte(&banda));
                 }
                 let g1 = gruppo(
                     1,

@@ -2,6 +2,15 @@
 // Si compila insieme a regolazioni.wgsl (ne usa `regola` e i suoi legami del gruppo 0):
 // un passo per livello, da `ingresso` (ciò che sta sotto) a `uscita`, a bande di righe.
 
+// Una parte della maschera (maschere.rs, `per_gpu`): da un piano della banda o da una formula sul colore sotto.
+struct ParteM {
+    tipo: u32,        // 0 piano, 1 luminanza, 2 colore
+    operazione: u32,  // 0 somma, 1 sottrai
+    inverti: u32,
+    piano: u32,
+    q0: f32, q1: f32, q2: f32, q3: f32, // luminanza: da, a, morbidezza; colore: a e b del centro, tolleranza, morbidezza
+}
+
 struct Strato {
     tipo: u32,        // 0 regolazione, 1 pixel
     fusione: u32,     // l'ordine di `Fusione`
@@ -10,11 +19,47 @@ struct Strato {
     altezza_l: u32,
     a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, // dal pixel del documento a quello dell'immagine
     con_maschera: u32,
+    inverti_maschera: u32,
+    n_parti: u32,
+    parti: array<ParteM>,
 }
 
 @group(1) @binding(0) var<storage, read> s: Strato;
 @group(1) @binding(1) var immagine_l: texture_2d<f32>;
-@group(1) @binding(2) var<storage, read> maschera_l: array<f32>; // la banda, un valore per pixel; un solo valore se manca
+@group(1) @binding(2) var<storage, read> maschera_l: array<f32>; // i piani della banda uno dopo l'altro, `larghezza × righe` valori ciascuno
+
+const FASCIA_MIN: f32 = 0.002;
+
+fn m_dolce(x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Le parti combinate nell'ordine, come `piano_delle` e `rasterizza` su CPU.
+fn valore_maschera(cb: vec3f, pixel: u32) -> f32 {
+    let passo = p.larghezza * p.righe;
+    var m = 0.0;
+    for (var k = 0u; k < s.n_parti; k++) {
+        let t = s.parti[k];
+        var v = 0.0;
+        if t.tipo == 0u {
+            v = maschera_l[t.piano * passo + pixel];
+        } else {
+            let lab = rec2020_a_oklab(cb);
+            if t.tipo == 1u {
+                let d = max(t.q2, FASCIA_MIN);
+                v = m_dolce((lab.x - t.q0) / d + 0.5) * m_dolce((t.q1 - lab.x) / d + 0.5);
+            } else {
+                let d = max(t.q3, FASCIA_MIN);
+                v = m_dolce((t.q2 - length(lab.yz - vec2f(t.q0, t.q1))) / d + 0.5);
+            }
+        }
+        if t.inverti != 0u { v = 1.0 - v; }
+        if t.operazione == 0u { m = m + v - m * v; } else { m = m * (1.0 - v); }
+    }
+    if s.inverti_maschera != 0u { m = 1.0 - m; }
+    return m;
+}
 
 fn liv_canale(modo: u32, cb: f32, cs: f32) -> f32 {
     switch modo {
@@ -84,7 +129,7 @@ fn compone(@builtin(global_invocation_id) id: vec3u) {
             alfa = 0.0;
         }
     }
-    if s.con_maschera != 0u { alfa = alfa * maschera_l[id.y * p.larghezza + id.x]; }
+    if s.con_maschera != 0u { alfa = alfa * valore_maschera(cb, id.y * p.larghezza + id.x); }
     let r = cb * (1.0 - alfa) + alfa * liv_fondi(s.fusione, cb, cs);
     uscita[i] = r.x;
     uscita[i + 1u] = r.y;

@@ -390,6 +390,92 @@ fn maschere_su_gpu_e_su_cpu() {
     );
 }
 
+/// Maschere che guardano i pixel sotto il livello, mescolate alle geometriche: luminanza con una geometrica prima e
+/// una dopo (due piani), colore con inverti, luminanza e colore su un livello di pixel.
+fn con_maschere_di_immagine(mut d: Documento) -> Documento {
+    let parte = |forma, operazione, inverti| Parte {
+        forma,
+        operazione,
+        inverti,
+    };
+    let lineare = |x0: f32, x1: f32| Forma::Lineare {
+        inizio: (x0, 0.0),
+        fine: (x1, 0.0),
+    };
+    let luminanza = |da, a, morbidezza| Forma::Luminanza { da, a, morbidezza };
+    let colore = |centro, tolleranza, morbidezza| Forma::Colore {
+        centro,
+        tolleranza,
+        morbidezza,
+    };
+    d.livelli[1].maschera = Some(Maschera {
+        parti: vec![
+            parte(lineare(0.9, 0.1), Operazione::Somma, false),
+            parte(luminanza(0.3, 0.7, 0.1), Operazione::Sottrai, false),
+            parte(lineare(0.1, 0.4), Operazione::Somma, false),
+        ],
+        inverti: false,
+    });
+    d.livelli[2].maschera = Some(Maschera {
+        parti: vec![
+            parte(luminanza(0.2, 0.8, 0.15), Operazione::Somma, false),
+            parte(
+                colore([0.2, 0.12, 0.1], 0.08, 0.05),
+                Operazione::Sottrai,
+                true,
+            ),
+        ],
+        inverti: false,
+    });
+    d.livelli[3].maschera = Some(Maschera {
+        parti: vec![parte(
+            colore([0.2, 0.12, 0.1], 0.1, 0.1),
+            Operazione::Somma,
+            false,
+        )],
+        inverti: true,
+    });
+    d
+}
+
+#[test]
+fn maschere_di_luminanza_e_di_colore_su_gpu_e_su_cpu() {
+    let senza = documento_a_cinque_livelli();
+    let d = con_maschere_di_immagine(documento_a_cinque_livelli());
+    let (cpu, gpu) = (d.compone(), motore().compone(&d).unwrap());
+    let cambia = de_massimo(&senza.compone(), &cpu);
+    assert!(cambia > 3.0, "le maschere muovono il risultato di {cambia}");
+    let de = de_massimo(&cpu, &gpu);
+    println!(
+        "luminanza e colore: ΔE2000 massimo {de:.4}, scarto dalle stesse senza maschere {cambia:.2}"
+    );
+    assert!(de < 1.0, "ΔE2000 massimo {de}");
+    // le maschere di immagine non sono né vuote né piene: lasciano fuori e prendono parti vere della foto
+    for i in [1, 2, 3] {
+        let m = d.livelli[i].maschera.as_ref().unwrap();
+        let piano = m.rasterizza(97, 83, &d.fondo.rgb);
+        let media = piano.iter().sum::<f32>() / piano.len() as f32;
+        assert!(
+            (0.05..0.95).contains(&media),
+            "livello {i}: copertura media {media}"
+        );
+    }
+    // e la GPU le legge davvero: con una tolleranza doppia il risultato cambia
+    let mut d = d;
+    if let Forma::Colore { tolleranza, .. } =
+        &mut d.livelli[3].maschera.as_mut().unwrap().parti[0].forma
+    {
+        *tolleranza *= 2.0;
+    }
+    let de_largo = de_massimo(&gpu, &motore().compone(&d).unwrap());
+    assert!(de_largo > 1.0, "la tolleranza non conta: {de_largo}");
+    // le bande, che qui hanno più piani per livello, danno lo stesso della foto intera
+    assert_eq!(
+        motore().compone(&d).unwrap(),
+        motore().compone_a_bande(&d, 97 * 4 * 3 * 7).unwrap()
+    );
+}
+
 #[test]
 fn la_maschera_decide_dove_il_livello_agisce() {
     // livello di regolazione (+2 stop) con sfumatura lineare da x = 0,2 a x = 0,8 su un documento di 100 pixel

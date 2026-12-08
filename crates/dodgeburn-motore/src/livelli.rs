@@ -204,7 +204,11 @@ impl Documento {
                 Contenuto::Pixel(p) => Some(p.inversa()),
                 Contenuto::Regolazione(_) => None,
             };
-            let maschera = livello.maschera.as_ref().map(|m| m.rasterizza(l, a));
+            // le parti di luminanza e di colore guardano ciò che c'è sotto: il documento composto fin qui
+            let maschera = livello
+                .maschera
+                .as_ref()
+                .map(|m| m.rasterizza(l, a, &fuori));
             for y in 0..a {
                 for x in 0..l {
                     let i = (y * l + x) * 3;
