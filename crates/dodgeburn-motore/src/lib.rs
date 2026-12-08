@@ -7,6 +7,7 @@ pub mod colore;
 pub mod exif;
 pub mod gpu;
 pub mod immagine;
+pub mod istogramma;
 mod jpeg;
 mod metadati;
 pub mod raw;
@@ -46,6 +47,8 @@ pub struct Motore {
     sviluppo: std::sync::OnceLock<wgpu::ComputePipeline>,
     /// La pipeline di `ritaglia`.
     ritaglio: std::sync::OnceLock<wgpu::ComputePipeline>,
+    /// La pipeline del conteggio dell'istogramma (`istogramma.rs`).
+    istogramma: std::sync::OnceLock<wgpu::ComputePipeline>,
 }
 
 const SHADER: &str = "
@@ -83,6 +86,7 @@ impl Motore {
             queue,
             sviluppo: Default::default(),
             ritaglio: Default::default(),
+            istogramma: Default::default(),
         })
     }
 

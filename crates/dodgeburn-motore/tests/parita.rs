@@ -3,12 +3,16 @@
 
 use dodgeburn_motore::colore::{REC2020_A_SRGB, per, srgb_codifica};
 use dodgeburn_motore::immagine::Immagine;
+use dodgeburn_motore::istogramma::Istogramma;
 use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::{Motore, software_da_ambiente};
 
 /// Foto di prova senza foto vere: una gamma di tinte, croma e luce da −7 a +2 stop, con grigi, neri e bianchi.
 fn foto() -> Immagine {
-    let (l, a) = (97usize, 83usize);
+    foto_di(97, 83)
+}
+
+fn foto_di(l: usize, a: usize) -> Immagine {
     let mut seme = 12345u32;
     let mut rgb = Vec::with_capacity(l * a * 3);
     for y in 0..a {
@@ -188,4 +192,65 @@ fn le_bande_danno_lo_stesso_della_foto_intera() {
         .sviluppa_a_bande(&foto(), &r, Some(&analisi), 97 * 12 * 7)
         .unwrap();
     assert_eq!(intera, a_bande);
+}
+
+/// Pixel che il conto della GPU mette in un codice diverso dal riferimento (al massimo un codice più in là,
+/// per un arrotondamento al confine): metà della distanza fra i due istogrammi, canale per canale.
+fn spostati(a: &Istogramma, b: &Istogramma) -> usize {
+    a.canali
+        .iter()
+        .zip(&b.canali)
+        .map(|(x, y)| {
+            x.iter()
+                .zip(y)
+                .map(|(p, q)| p.abs_diff(*q) as usize)
+                .sum::<usize>()
+                / 2
+        })
+        .max()
+        .unwrap()
+}
+
+/// L'istogramma contato dalla GPU è quello dei pixel sviluppati (stessi codici a 8 bit di `in_8bit`), anche a
+/// bande, e con più gruppi di calcolo (foto più grande di 4096 pixel).
+#[test]
+fn l_istogramma_della_gpu_torna_con_il_riferimento() {
+    let motore = Motore::nuovo(software_da_ambiente()).expect("nessun adattatore wgpu");
+    let r = Regolazioni {
+        esposizione: 0.7,
+        contrasto: 30.0,
+        saturazione: 40.0,
+        ..Default::default()
+    };
+    for (l, a) in [(97, 83), (640, 480)] {
+        let foto = foto_di(l, a);
+        let analisi = dodgeburn_motore::toni::analizza(&foto.rgb, l, a);
+        let (pixel, h) = motore
+            .sviluppa_con_istogramma(&foto, &r, Some(&analisi))
+            .unwrap();
+        assert_eq!(
+            pixel,
+            motore.sviluppa_con(&foto, &r, Some(&analisi)).unwrap()
+        );
+        for canale in &h.canali {
+            assert_eq!(
+                canale.iter().sum::<u32>() as usize,
+                l * a,
+                "ogni pixel conta una volta"
+            );
+        }
+        let cpu = Istogramma::da_pixel(&pixel);
+        let diversi = spostati(&h, &cpu);
+        println!("{l}×{a}: {diversi} pixel su {} in un codice vicino", l * a);
+        assert!(
+            diversi * 500 <= l * a,
+            "{diversi} pixel su {} cambiano codice",
+            l * a
+        );
+        // a bande (7 righe alla volta) si conta lo stesso
+        let (_, a_bande) = motore
+            .sviluppa_con_istogramma_a_bande(&foto, &r, Some(&analisi), (l * 12 * 7) as u64)
+            .unwrap();
+        assert_eq!(a_bande, h, "le bande non cambiano il conteggio");
+    }
 }
