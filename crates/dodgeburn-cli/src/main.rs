@@ -1,4 +1,4 @@
-//! Il motore senza finestra. Uso: `dodgeburn info`, `dodgeburn prova <file.png>`; con DODGEBURN_SOFTWARE=1 usa la GPU software.
+//! Il motore senza finestra. Uso: `dodgeburn info`, `dodgeburn raw info|sviluppa`, `dodgeburn prova <file.png>`; con DODGEBURN_SOFTWARE=1 usa la GPU software.
 
 use dodgeburn_motore::immagine::{self, Formato, Spazio, Uscita};
 use dodgeburn_motore::regolazioni::Regolazioni;
@@ -33,6 +33,20 @@ fn esegui() -> Result<(), Errore> {
                 .map_err(|e| Errore(e.to_string()))
         }
         ["esporta", sorgente, dest, opzioni @ ..] => esporta(sorgente, dest, opzioni),
+        // per le prove di colore sui RAW (SPEC §5, C1, C2, C8)
+        ["raw", "info", file] => {
+            let i = dodgeburn_motore::raw::info(Path::new(file))?;
+            println!("{} {} {}x{} bianco {:?}", i.marca, i.modello, i.larghezza, i.altezza, i.bianco);
+            Ok(())
+        }
+        ["raw", "sviluppa", file, dest, ev @ ..] => {
+            let mut img = immagine::apri(Path::new(file))?;
+            if let [ev] = ev {
+                let esposizione = ev.parse().map_err(|_| Errore("l'esposizione è in stop, per esempio -0.55".into()))?;
+                img.regola(&Regolazioni { esposizione, ..Default::default() });
+            }
+            immagine::scrivi_per_le_prove(&img, Path::new(dest))
+        }
         ["ricetta", "mostra", foto] => {
             println!("{:?}", sidecar::apri(Path::new(foto))?);
             Ok(())
@@ -47,14 +61,14 @@ fn esegui() -> Result<(), Errore> {
             }
             Ok(())
         }
-        _ => Err(Errore("uso: dodgeburn info | prova <file.png> | esporta <sorgente> <destinazione> [--p3] [--16] [--lato N] [--qualita N] [--sovrascrivi] [--esposizione N --contrasto N --alte-luci N --ombre N --punto-nero N --luminosita N --temperatura N --tinta N --saturazione N --vividezza N]  (DODGEBURN_SOFTWARE=1 per la GPU software)".into())),
+        _ => Err(Errore("uso: dodgeburn info | prova <file.png> | esporta <sorgente> <destinazione> [--p3] [--16] [--lato N] [--qualita N] [--sovrascrivi] [--senza-metadati] [--esposizione N --contrasto N --alte-luci N --ombre N --punto-nero N --luminosita N --temperatura N --tinta N --saturazione N --vividezza N]  (DODGEBURN_SOFTWARE=1 per la GPU software)".into())),
     }
 }
 
 /// Il formato lo dice l'estensione della destinazione (.jpg, .png, .tif).
 fn esporta(sorgente: &str, dest: &str, opzioni: &[&str]) -> Result<(), Errore> {
-    let (mut spazio, mut sedici, mut lato, mut qualita, mut sovrascrivi) =
-        (Spazio::Srgb, false, None, 92, false);
+    let (mut spazio, mut sedici, mut lato, mut qualita, mut sovrascrivi, mut metadati) =
+        (Spazio::Srgb, false, None, 92, false, true);
     let mut regolazioni = Regolazioni::default();
     let mut it = opzioni.iter();
     while let Some(&o) = it.next() {
@@ -67,6 +81,7 @@ fn esporta(sorgente: &str, dest: &str, opzioni: &[&str]) -> Result<(), Errore> {
             "--p3" => spazio = Spazio::DisplayP3,
             "--16" => sedici = true,
             "--sovrascrivi" => sovrascrivi = true,
+            "--senza-metadati" => metadati = false,
             "--lato" => lato = Some(valore()? as u32),
             "--qualita" => qualita = valore()?.clamp(1.0, 100.0) as u8,
             "--temperatura" => regolazioni.temperatura = valore()?,
@@ -106,6 +121,7 @@ fn esporta(sorgente: &str, dest: &str, opzioni: &[&str]) -> Result<(), Errore> {
         lato_lungo: lato,
         protetti: &[Path::new(sorgente)],
         sovrascrivi,
+        metadati: metadati.then_some(Path::new(sorgente)),
     };
     immagine::esporta(&img, Path::new(dest), &uscita, &AtomicBool::new(false))
 }

@@ -59,6 +59,7 @@ impl Sviluppo {
             altezza: a,
             rgb,
             avviso: None,
+            vista: self.base.vista,
         };
         Ok(Sviluppata {
             pixel: SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(

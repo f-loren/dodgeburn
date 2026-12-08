@@ -7,11 +7,13 @@
 use crate::colore::{Mat3, REC2020_A_SRGB, Rgb, per, srgb_codifica};
 use crate::regolazioni::Regolazioni;
 use crate::toni;
+use crate::vista::Vista;
 use crate::{Errore, errore};
+use crate::{jpeg, metadati};
 use image::{
     DynamicImage, ExtendedColorType, ImageBuffer, ImageDecoder, ImageEncoder, ImageReader,
     Rgb as Px,
-    codecs::{jpeg::JpegEncoder, png::PngEncoder, tiff::TiffEncoder},
+    codecs::png::PngEncoder,
     imageops::{self, FilterType},
 };
 use moxcms::{ColorProfile, Layout, ToneReprCurve, TransformOptions};
@@ -34,6 +36,8 @@ pub struct Immagine {
     pub rgb: Vec<f32>,
     /// Cosa è andato storto senza fermare l'apertura (profilo illeggibile: letta come sRGB).
     pub avviso: Option<String>,
+    /// Come la scena diventa schermo: i RAW passano dalla sigmoide, JPEG e PNG vanno così come sono (R41).
+    pub vista: Vista,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,6 +67,8 @@ pub struct Uscita<'a> {
     pub protetti: &'a [&'a Path],
     /// Consente di sostituire un file che esiste già e non è protetto.
     pub sovrascrivi: bool,
+    /// Il file da cui portare i metadati (EXIF, GPS, autore); `None` li toglie tutti. Il profilo colore c'è sempre.
+    pub metadati: Option<&'a Path>,
 }
 
 /// Profilo ICC da incorporare. moxcms scrive l'ora di creazione a ogni `encode` e non c'è modo di dargliela:
@@ -99,6 +105,9 @@ pub fn miniatura(
     larghezza: u32,
     altezza: u32,
 ) -> Result<(u32, u32, Vec<u8>), Errore> {
+    if crate::raw::e_raw(percorso) {
+        return crate::raw::miniatura(percorso, larghezza, altezza);
+    }
     let mut dec = ImageReader::open(percorso)
         .map_err(errore)?
         .with_guessed_format()
@@ -112,8 +121,11 @@ pub fn miniatura(
     Ok((rgb.width(), rgb.height(), rgb.into_raw()))
 }
 
-/// Apre un JPEG, PNG o TIFF in sola lettura, applica l'orientamento EXIF e porta i colori in Rec. 2020 lineare.
+/// Apre un RAW (con rawler) o un JPEG, PNG o TIFF in sola lettura, applica l'orientamento EXIF e porta i colori in Rec. 2020 lineare.
 pub fn apri(percorso: &Path) -> Result<Immagine, Errore> {
+    if crate::raw::e_raw(percorso) {
+        return crate::raw::apri(percorso);
+    }
     let mut dec = ImageReader::open(percorso)
         .map_err(errore)?
         .with_guessed_format()
@@ -152,6 +164,7 @@ pub fn apri(percorso: &Path) -> Result<Immagine, Errore> {
         altezza,
         rgb,
         avviso,
+        vista: Vista::Passthrough,
     })
 }
 
@@ -282,6 +295,7 @@ impl Immagine {
             altezza: na,
             rgb,
             avviso: None,
+            vista: self.vista,
         }))
     }
 
@@ -294,6 +308,7 @@ impl Immagine {
                 altezza: self.altezza,
                 rgb: self.rgb.clone(),
                 avviso: None,
+                vista: self.vista,
             },
         }
     }
@@ -316,7 +331,7 @@ impl Immagine {
         };
         let mut out = Vec::with_capacity(self.rgb.len());
         for p in self.rgb.chunks_exact(3) {
-            let c: Rgb = per(&m, [p[0], p[1], p[2]]);
+            let c: Rgb = per(&m, self.vista.applica([p[0], p[1], p[2]]));
             out.extend(c.map(|v| tabella[(v.clamp(0.0, 1.0) * (N - 1) as f32).round() as usize]));
         }
         out
@@ -347,11 +362,26 @@ fn codifica(
             return Err(errore("annullata"));
         }
         for p in riga.chunks_exact(3) {
-            let c: Rgb = per(&m, [p[0], p[1], p[2]]);
+            let c: Rgb = per(&m, img.vista.applica([p[0], p[1], p[2]]));
             out.extend(c.map(|v| srgb_codifica(v.clamp(0.0, 1.0))));
         }
     }
     Ok((l, a, out))
+}
+
+/// Per le prove di colore: la foto con la vista applicata, in Rec. 2020 lineare, TIFF a 16 bit senza profilo
+/// (lo stesso spazio dei riferimenti di darktable). Non protegge niente: è uno strumento, non l'esportazione.
+pub fn scrivi_per_le_prove(img: &Immagine, dest: &Path) -> Result<(), Errore> {
+    // image vuole i 16 bit nell'ordine di byte della macchina
+    let byte: Vec<u8> = img
+        .rgb
+        .chunks_exact(3)
+        .flat_map(|p| img.vista.applica([p[0], p[1], p[2]]))
+        .flat_map(|v| ((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_ne_bytes())
+        .collect();
+    let mut f = BufWriter::new(File::create(dest).map_err(errore)?);
+    metadati::scrivi_tiff(&mut f, &byte, img.larghezza, img.altezza, true, &[], &[])?;
+    f.flush().map_err(errore)
 }
 
 /// Scrive `img` (già regolata) in `dest`. Rifiuta una destinazione protetta o già esistente (salvo `sovrascrivi`).
@@ -365,6 +395,10 @@ pub fn esporta(
     controlla_destinazione(dest, u)?;
     let (l, a, valori) = codifica(img, u.spazio, u.lato_lungo, annulla)?;
     let icc = profilo_icc(u.spazio)?;
+    let campi = match u.metadati {
+        Some(o) => metadati::da_mantenere(o, u.spazio, l, a)?,
+        None => vec![],
+    };
 
     let sedici = matches!(
         u.formato,
@@ -393,28 +427,24 @@ pub fn esporta(
         w: BufWriter::new(file),
         annulla,
     };
+    let exif = metadati::blocco_exif(&campi)?;
     let r = match u.formato {
-        Formato::Jpeg(q) => {
-            let mut e = JpegEncoder::new_with_quality(&mut w, q.clamp(1, 100));
-            e.set_icc_profile(icc).map_err(errore)?;
-            e.write_image(&byte, l, a, tipo)
-        }
+        Formato::Jpeg(q) => jpeg::scrivi(&mut w, &byte, (l, a), q, &icc, exif.as_deref(), annulla),
         Formato::Png { .. } => {
             let mut e = PngEncoder::new(&mut w);
             e.set_icc_profile(icc).map_err(errore)?;
-            e.write_image(&byte, l, a, tipo)
+            if let Some(x) = exif {
+                e.set_exif_metadata(x).map_err(errore)?;
+            }
+            e.write_image(&byte, l, a, tipo).map_err(errore)
         }
-        Formato::Tiff { .. } => {
-            let mut e = TiffEncoder::new(&mut w);
-            e.set_icc_profile(icc).map_err(errore)?;
-            e.write_image(&byte, l, a, tipo)
-        }
+        Formato::Tiff { .. } => metadati::scrivi_tiff(&mut w, &byte, l, a, sedici, &icc, &campi),
     };
     r.map_err(|e| {
         if annulla.load(Relaxed) {
             errore("annullata")
         } else {
-            errore(e)
+            e
         }
     })?;
     let file = w.w.into_inner().map_err(|e| errore(e.error()))?;
@@ -439,6 +469,7 @@ mod prove {
             altezza: 1,
             rgb,
             avviso: None,
+            vista: Vista::Passthrough,
         };
         let (_, _, esatto) = codifica(&img, Spazio::Srgb, None, &AtomicBool::new(false)).unwrap();
         for (a, b) in img.in_8bit(Spazio::Srgb).iter().zip(&esatto) {
@@ -477,6 +508,7 @@ mod prove {
             lato_lungo: None,
             protetti,
             sovrascrivi: false,
+            metadati: None,
         }
     }
 
@@ -583,6 +615,7 @@ mod prove {
             altezza: 1,
             rgb,
             avviso: None,
+            vista: Vista::Passthrough,
         };
         // dall'sRGB lineare al Rec. 2020 lineare, come farebbe apri()
         let rgb = sorg
@@ -695,6 +728,7 @@ mod prove {
             altezza: 20,
             rgb: vec![0.2; 40 * 20 * 3],
             avviso: None,
+            vista: Vista::Passthrough,
         };
         let no = AtomicBool::new(false);
         let (l, a, v) = codifica(&img, Spazio::Srgb, Some(10), &no).unwrap();
@@ -711,6 +745,7 @@ mod prove {
             altezza: a as u32,
             rgb: vec![0.0; l * a * 3],
             avviso: None,
+            vista: Vista::Passthrough,
         };
         for (i, p) in img.rgb.chunks_exact_mut(3).enumerate() {
             p.fill(if i % l < l / 2 { 0.004 } else { 0.5 });
@@ -732,6 +767,7 @@ mod prove {
         let mut ferma = Immagine {
             rgb: prima.clone(),
             avviso: None,
+            vista: Vista::Passthrough,
             ..img
         };
         ferma.regola(&Regolazioni::default());

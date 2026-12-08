@@ -13,6 +13,7 @@ mod sviluppo;
 
 use cartella::Elenco;
 use dodgeburn_motore::Motore;
+use dodgeburn_motore::exif::{self, Scatto};
 use dodgeburn_motore::immagine;
 use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::sidecar::{self, Esito, Ricetta};
@@ -40,6 +41,8 @@ struct Apertura {
     sviluppo: Sviluppo,
     percorso: PathBuf,
     iniziale: Regolazioni,
+    /// ISO, focale, diaframma e tempo letti dagli EXIF
+    scatto: Scatto,
     /// false per una ricetta di una versione più nuova, per una cartella illeggibile e per le catture
     salva: bool,
 }
@@ -75,6 +78,7 @@ fn apri_foto(percorso: PathBuf, motore: Arc<Motore>, puo_salvare: bool) -> Apert
     };
     let apertura = Apertura {
         sviluppo,
+        scatto: exif::leggi(&percorso).unwrap_or_default(),
         percorso,
         iniziale,
         salva: salva && puo_salvare,
@@ -157,7 +161,7 @@ impl Sessione {
                         .into(),
                 );
                 ui.set_cartella_dettaglio(format!("{} foto", e.foto.len()).into());
-                // niente dati d'esempio finché non si leggono gli EXIF
+                // niente dati d'esempio: ISO, focale, diaframma e tempo arrivano con la foto (`installa`)
                 ui.set_iso(Default::default());
                 ui.set_focale(Default::default());
                 ui.set_diaframma(Default::default());
@@ -222,6 +226,11 @@ impl Sessione {
                 .into(),
         );
         ui.set_stato_salvataggio(avviso.unwrap_or("Modifiche salvate").into());
+        let s = &a.scatto;
+        ui.set_iso(s.etichetta_iso().unwrap_or_default().into());
+        ui.set_focale(s.etichetta_focale().unwrap_or_default().into());
+        ui.set_diaframma(s.etichetta_diaframma().unwrap_or_default().into());
+        ui.set_tempo(s.etichetta_tempo().unwrap_or_default().into());
         let lavoratore = Rc::new(avvia_lavoratore(a.sviluppo, ui.as_weak()));
         {
             let mut c = self.corrente.borrow_mut();

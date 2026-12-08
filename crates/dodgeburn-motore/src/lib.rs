@@ -4,12 +4,17 @@
 use std::fmt;
 
 pub mod colore;
+pub mod exif;
 pub mod gpu;
 pub mod immagine;
 pub mod istogramma;
+mod jpeg;
+mod metadati;
+pub mod raw;
 pub mod regolazioni;
 pub mod sidecar;
 pub mod toni;
+pub mod vista;
 
 #[derive(Debug)]
 pub struct Errore(pub String);

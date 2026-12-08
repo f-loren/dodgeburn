@@ -39,6 +39,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: RAW pubblico (Nikon D500, raw.pixls.us)
+        shell: bash
+        run: |
+          curl -L --fail --retry 4 --retry-delay 5 -o d500.nef https://raw.pixls.us/data/Nikon/D500/Nikon_D500_RAWL_14bit_LosslessCompressed.NEF
+          # su Windows `pwd -W` dà un percorso che Rust capisce
+          DODGEBURN_RAW_PROVA="$(pwd -W 2>/dev/null || pwd)/d500.nef" cargo test -p dodgeburn-motore --test raw -- --nocapture
       - name: Riga di comando
         shell: bash
         run: |
@@ -58,6 +64,9 @@ jobs:
       - name: Cartella con la striscia di miniature vere
         shell: bash
         run: ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- crates/dodgeburn-app/demo/s1011.jpg --cattura cattura-cartella-${{ matrix.nome }}.png
+      - name: Finestra con un RAW sviluppato
+        shell: bash
+        run: ${{ matrix.schermo }} cargo run -q -p dodgeburn-app -- d500.nef --cattura cattura-raw-${{ matrix.nome }}.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:
