@@ -1,0 +1,10 @@
+mire1.cr2 https://raw.githubusercontent.com/darktable-org/darktable-tests/9153862fd73e5279fa63211df95ae4d7c4b9ce7d/images/mire1.cr2
+IMG_2581.CR2 https://raw.githubusercontent.com/colour-science/colour-checker-detection-examples-datasets/4cffb7899cab03d5e674d98e04221d0b33009380/detection/IMG_2581.CR2
+IMG_1967.CR2 https://raw.githubusercontent.com/colour-science/colour-checker-detection-examples-datasets/4cffb7899cab03d5e674d98e04221d0b33009380/detection/IMG_1967.CR2
+DSC04125.ARW https://raw.pixls.us/data/Sony/ILCE-7S/DSC04125.ARW
+DSC_0009.NEF https://raw.pixls.us/data/Nikon/D3000/DSC_0009.NEF
+ESP_0352.NEF https://raw.pixls.us/data/Nikon/D610/ESP_0352.NEF
+Nikon_D500_RAWL_14bit_LosslessCompressed.NEF https://raw.pixls.us/data/Nikon/D500/Nikon_D500_RAWL_14bit_LosslessCompressed.NEF
+pbs_7117.nef https://raw.pixls.us/data/Nikon/D200/pbs_7117.nef
+IMG_8728.CR2 https://raw.pixls.us/data/Canon/EOS%20Digital%20Rebel%20XT/IMG_8728.CR2
+20170423_113243_A450_07665.ARW https://raw.pixls.us/data/Sony/DSLR-A450/20170423_113243_A450_07665.ARW
