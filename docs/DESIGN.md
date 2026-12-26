@@ -7,7 +7,7 @@ Fase: 2 · Skill: manutenzione-progetto (2026-11-28), direzione-visiva (2026-11-
 
 Scelta da Lorenzo il 03/12/2026 fra tre proposte (`design/direzioni/confronto.png`): **«Classico» con i cursori di «Zone»**, nelle sue parole «un C con i cursori di B, ovvero i colori e le tacchette».
 
-- La foto occupa tutta la finestra. I controlli sono pannelli di vetro scuro sopra di lei, non una cornice attorno.
+- I controlli sono pannelli di vetro scuro, non una cornice. Senza zoom la foto sta intera nello spazio libero fra pannelli, barra e striscia e nessun comando la copre (R42, 05/12); solo ingrandendo un dettaglio la foto passa sotto i pannelli, che restano di vetro proprio per questo.
 - L'aspetto è lo standard della categoria, quello di Photomator e Pixelmator Pro, eseguito con cura: niente tratti decorativi propri.
 - L'unico pezzo nostro è il cursore: la traccia mostra i toni o i colori che il cursore tocca, con le tacchette sotto.
 - Tema solo scuro. Si lavora la sera su uno schermo P3 e un'interfaccia chiara o colorata falsa il giudizio sul colore della foto. Un tema chiaro non è previsto nella v0.1.
