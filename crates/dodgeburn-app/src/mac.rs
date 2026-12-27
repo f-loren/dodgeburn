@@ -30,13 +30,18 @@ pub fn intercetta_esci(puo_chiudere: impl Fn() -> bool + 'static) {
                 deve_terminare
                     as unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
             );
-            ffi::class_addMethod(
+            let aggiunto = ffi::class_addMethod(
                 classe.cast_mut(),
                 sel!(applicationShouldTerminate:),
                 metodo,
                 c"Q@:@".as_ptr(),
             )
-            .as_bool()
+            .as_bool();
+            // AppKit può aver annotato i metodi del delegato quando lo ha ricevuto: lo si toglie e rimette perché
+            // li riguardi (NSApplication non lo trattiene, lo tiene vivo winit)
+            let _: () = msg_send![app, setDelegate: std::ptr::null_mut::<AnyObject>()];
+            let _: () = msg_send![app, setDelegate: delegato];
+            aggiunto
         })
     };
     if !aggiunto {
