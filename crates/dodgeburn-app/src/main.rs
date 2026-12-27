@@ -3043,6 +3043,71 @@ mod prove {
         gira();
     }
 
+    /// Clic vero su «Esposizione», poi Tab due volte: i pannelli spariscono e tornano.
+    fn clic_su_un_cursore_e_due_tab(ui: &Finestra) {
+        use slint::platform::Key;
+        let e = cursore(ui, "Esposizione");
+        let (p, m) = (e.absolute_position(), e.size());
+        let punto = (p.x + m.width * 0.6, p.y + 28.0);
+        trascina_puntatore(ui, punto, punto);
+        gira();
+        assert_eq!(
+            cursore(ui, "Esposizione").accessible_value().unwrap(),
+            "+1,00"
+        );
+        premi(ui, Key::Tab);
+        assert!(ui.get_alterna(), "il primo Tab nasconde");
+        premi(ui, Key::Tab);
+        assert!(!ui.get_alterna(), "il secondo Tab rimostra");
+    }
+
+    #[test]
+    fn dopo_un_cursore_tab_non_va_perso() {
+        let d = cartella_di_prova("tab-cursore", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        clic_su_un_cursore_e_due_tab(&ui);
+        con_tasti(&ui, true, false, "z");
+        assert_eq!(valore(&s, "Esposizione"), 0.0, "Ctrl+Z dopo i due Tab");
+    }
+
+    #[test]
+    fn dopo_un_cursore_tab_non_va_perso_nemmeno_in_ritaglia() {
+        use slint::platform::Key;
+        let d = cartella_di_prova("tab-cursore-ritaglio", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglio_aperto(&ui, &s);
+        clic_su_un_cursore_e_due_tab(&ui);
+        premi(&ui, Key::Escape);
+        assert_eq!(ui.get_strumento(), 0, "Esc dopo i due Tab");
+        con_tasti(&ui, true, false, "z");
+        assert_eq!(valore(&s, "Esposizione"), 0.0, "Ctrl+Z dopo Esc");
+    }
+
+    /// Tab non nasconde Ritaglia: il fuoco sul riquadro o sull'angolo resta dov'è.
+    #[test]
+    fn in_ritaglia_tab_lascia_il_fuoco_al_riquadro_e_all_angolo() {
+        use slint::platform::Key;
+        let d = cartella_di_prova("tab-riquadro", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglio_aperto(&ui, &s);
+        let g = ui.global::<Ritagliatore>();
+        clic(&ui, "Riquadro di ritaglio");
+        let x = g.get_cx();
+        premi(&ui, Key::Tab);
+        premi(&ui, Key::LeftArrow);
+        assert!(g.get_cx() < x, "la freccia sposta ancora il riquadro");
+        premi(&ui, Key::Tab);
+        assert!(!ui.get_alterna());
+        clic(&ui, "Angolo");
+        let gradi = g.get_angolo().valore;
+        premi(&ui, Key::Tab);
+        premi(&ui, Key::RightArrow);
+        assert!(
+            g.get_angolo().valore > gradi,
+            "la freccia muove ancora l'angolo"
+        );
+    }
+
     #[test]
     fn dopo_un_clic_sul_riquadro_la_tastiera_risponde_ancora() {
         use slint::platform::Key;
