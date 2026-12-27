@@ -8,9 +8,11 @@
 use crate::immagine::Immagine;
 use crate::istogramma::Istogramma;
 use crate::regolazioni::Regolazioni;
+use crate::ritaglio::Ritaglio;
 use crate::toni::{Analisi, analizza};
 use crate::vista::{Vista, per_la_gpu};
 use crate::{Errore, Motore, errore};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const SHADER: &str = include_str!("shaders/regolazioni.wgsl");
 
@@ -25,6 +27,47 @@ impl Motore {
             .serve_l_analisi()
             .then(|| analizza(&img.rgb, img.larghezza as usize, img.altezza as usize));
         self.sviluppa_con(img, r, analisi.as_ref())
+    }
+
+    /// La foto com'è nell'esportazione: le regolazioni sulla GPU (con il bianco dei RAW, come fa lo schermo) e poi,
+    /// se c'è, il ritaglio con il raddrizzamento, in pixel di `img`. Torna in scena lineare con la vista di `img`
+    /// ancora da applicare: la applica `immagine::esporta`. Si ferma fra un passo e l'altro quando `annulla` è vera.
+    /// shortcut: un passo già partito sulla GPU non si interrompe a metà; il segnale si guarda fra i passi (misura,
+    /// bianco, regolazioni, ritaglio) e dentro la scrittura del file; da stringere se la prova sul Mac dice più di 100 ms.
+    pub fn sviluppa_foto(
+        &self,
+        mut img: Immagine,
+        r: &Regolazioni,
+        ritaglio: Option<&Ritaglio>,
+        annulla: &AtomicBool,
+    ) -> Result<Immagine, Errore> {
+        let ferma = || {
+            if annulla.load(Relaxed) {
+                Err(errore("annullata"))
+            } else {
+                Ok(())
+            }
+        };
+        // la misura si prende sulla foto com'è, prima del bianco, come sull'anteprima
+        let analisi = r
+            .serve_l_analisi()
+            .then(|| analizza(&img.rgb, img.larghezza as usize, img.altezza as usize));
+        ferma()?;
+        let r = match img.matrice_bianco(r) {
+            Some(m) => {
+                let r = img.senza_bianco(r);
+                img.applica_matrice(&m);
+                r
+            }
+            None => *r,
+        };
+        ferma()?;
+        img.rgb = self.sviluppa_con(&img, &r, analisi.as_ref())?;
+        ferma()?;
+        match ritaglio {
+            Some(t) => self.ritaglia(&img, t),
+            None => Ok(img),
+        }
     }
 
     /// Come `sviluppa` con l'analisi già misurata sulla stessa foto: l'interfaccia la misura una volta e poi

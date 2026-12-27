@@ -185,6 +185,11 @@ impl Stato {
         }
     }
 
+    /// Le dimensioni della foto non ritagliata, in pixel.
+    pub fn originale(&self) -> (u32, u32) {
+        self.originale
+    }
+
     /// Lo strumento Ritaglia è aperto.
     pub fn aperto(&self) -> bool {
         self.in_modifica.is_some()

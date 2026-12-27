@@ -2,11 +2,12 @@ import { Tema } from "tema.slint";
 import { Voce, Parametro, Vetro, Icona, Cursore, Pulsante, PulsanteIcona, Segmenti, MenuAComparsa, FotoInFinestra } from "componenti.slint";
 import { SchermataRitaglio, Ritagliatore } from "ritaglia.slint";
 import { Avviso, Conferma } from "avvisi.slint";
+import { Esportatore, FoglioEsporta, PillolaEsporta } from "esporta.slint";
 import "../assets/fonts/Inter-Regular.ttf";
 import "../assets/fonts/Inter-Medium.ttf";
 import "../assets/fonts/Inter-SemiBold.ttf";
 
-export { Parametro, Ritagliatore, FotoInFinestra }
+export { Parametro, Ritagliatore, FotoInFinestra, Esportatore }
 
 export struct Livello {
     nome: string,
@@ -202,6 +203,11 @@ export component Finestra inherits Window {
     in property <string> avviso;
     // il testo della conferma di chiusura; vuoto se non si sta chiedendo
     in-out property <string> conferma;
+    in property <string> conferma-titolo: "Modifiche non salvate";
+    in property <string> conferma-azione: "Chiudi senza salvare";
+    // il foglio di esportazione è aperto (Rust lo apre con «Esporta…» e lo chiude)
+    in-out property <bool> esporta-aperto: false;
+    changed esporta-aperto => { if !root.esporta-aperto { radice.focus(); } }
     callback chiudi-senza-salvare();
     // il pulsante della conferma che Invio e Spazio premono: 0 «Annulla», 1 «Chiudi senza salvare»
     private property <int> scelta: 0;
@@ -303,6 +309,13 @@ export component Finestra inherits Window {
         // La conferma è un foglio: nessun tasto arriva a ciò che sta sotto. Tab e frecce cambiano la scelta, Invio
         // e Spazio la premono, Esc è «Annulla».
         capture-key-pressed(e) => {
+            // il foglio di esportazione: Esc chiude, Invio esporta; il resto va al campo del nome, ma non sale alla finestra
+            if root.esporta-aperto && root.conferma == "" {
+                if e.text == Key.Escape { Esportatore.chiudi(); return accept; }
+                if e.text == Key.Return { if Esportatore.si-puo { Esportatore.esporta(); } return accept; }
+                if e.text == Key.Tab || e.text == Key.Backtab || e.text == Key.PageUp || e.text == Key.PageDown { return accept; }
+                return reject;
+            }
             if root.conferma == "" { return reject; }
             if e.text == Key.Escape {
                 root.conferma = "";
@@ -315,6 +328,7 @@ export component Finestra inherits Window {
             accept
         }
         key-pressed(e) => {
+            if root.esporta-aperto { return reject; }
             if e.text == Key.Tab { root.alterna = !root.alterna; return accept; }
             if e.text == Key.Escape && root.cassetto { root.cassetto-aperto = false; return accept; }
             if e.text == Key.Escape && root.strumento == 1 { Ritagliatore.scarta(); return accept; }
@@ -505,7 +519,7 @@ export component Finestra inherits Window {
                 }
             }
             if !root.barra-media: Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
-            Pulsante { testo: "Esporta…"; stile: 1; abilitato: false; y: (parent.height - self.height) / 2; }
+            Pulsante { testo: "Esporta…"; stile: 1; abilitato: Esportatore.abilitato; y: (parent.height - self.height) / 2; premuto => { Esportatore.apri(); } }
         }
     }
 
@@ -668,11 +682,22 @@ export component Finestra inherits Window {
             background: @linear-gradient(90deg, Tema.vetro-pieno.transparentize(1) 0%, Tema.vetro-pieno 100%);
         }
     }
+    if Esportatore.pillola != "": PillolaEsporta {
+        z: 8;
+        massimo: root.l-barra - 2 * Tema.distanza;
+        x: root.sinistra + (root.l-barra - self.width) / 2;
+        y: parent.height - Tema.distanza - Tema.altezza-striscia - Tema.distanza - self.height;
+    }
+    if root.esporta-aperto: FoglioEsporta {
+        z: 15;
+        width: parent.width;
+        height: parent.height;
+    }
     if root.conferma != "": Conferma {
         z: 20;
-        titolo: "Modifiche non salvate";
+        titolo: root.conferma-titolo;
         testo: root.conferma;
-        azione: "Chiudi senza salvare";
+        azione: root.conferma-azione;
         su-azione: root.scelta == 1;
         confermato => { root.chiudi-senza-salvare(); }
         annullato => { root.conferma = ""; }

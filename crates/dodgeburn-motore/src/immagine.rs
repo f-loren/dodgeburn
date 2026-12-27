@@ -292,21 +292,57 @@ fn canonico(p: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn controlla_destinazione(dest: &Path, u: &Uscita) -> Result<(), Errore> {
+/// Dove cade una destinazione: libera, su un file che c'è già, o su un originale (che non si scrive mai).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Destinazione {
+    Libera,
+    Esiste,
+    Originale,
+}
+
+/// Come `esporta` giudica `dest` rispetto agli `protetti`: con i collegamenti simbolici sciolti, quindi un altro
+/// nome dello stesso file è lo stesso file. Una cartella che non si raggiunge è un errore.
+pub fn destinazione(dest: &Path, protetti: &[&Path]) -> Result<Destinazione, Errore> {
     let d = canonico(dest).map_err(|e| Errore(format!("destinazione non raggiungibile: {e}")))?;
-    for p in u.protetti {
-        if fs::canonicalize(p).is_ok_and(|c| c == d) {
-            return Err(Errore(format!(
-                "{} è un originale: l'esportazione non lo scrive mai",
-                dest.display()
-            )));
+    if protetti
+        .iter()
+        .any(|p| fs::canonicalize(p).is_ok_and(|c| c == d))
+    {
+        return Ok(Destinazione::Originale);
+    }
+    Ok(if dest.exists() {
+        Destinazione::Esiste
+    } else {
+        Destinazione::Libera
+    })
+}
+
+fn controlla_destinazione(dest: &Path, u: &Uscita) -> Result<(), Errore> {
+    match destinazione(dest, u.protetti)? {
+        Destinazione::Originale => Err(Errore(format!(
+            "{} è un originale: l'esportazione non lo scrive mai",
+            dest.display()
+        ))),
+        // shortcut: fra questo controllo e il rename un altro programma può creare il file; basta per un uso da una sola app
+        Destinazione::Esiste if !u.sovrascrivi => {
+            Err(Errore(format!("{} esiste già", dest.display())))
         }
+        _ => Ok(()),
     }
-    // shortcut: fra questo controllo e il rename un altro programma può creare il file; basta per un uso da una sola app
-    if dest.exists() && !u.sovrascrivi {
-        return Err(Errore(format!("{} esiste già", dest.display())));
+}
+
+/// Le misure di una foto `l`×`a` esportata con il lato lungo `lato` (come `esporta`): mai più grande di com'è.
+pub fn dimensioni_con_lato(l: u32, a: u32, lato: Option<u32>) -> (u32, u32) {
+    match lato {
+        Some(lato) if lato != 0 && lato < l.max(a) => {
+            let f = f64::from(lato) / f64::from(l.max(a));
+            (
+                ((f64::from(l) * f).round() as u32).max(1),
+                ((f64::from(a) * f).round() as u32).max(1),
+            )
+        }
+        _ => (l, a),
     }
-    Ok(())
 }
 
 impl Immagine {
@@ -317,14 +353,10 @@ impl Immagine {
         annulla: &AtomicBool,
     ) -> Result<Option<Immagine>, Errore> {
         let (l, a) = (self.larghezza, self.altezza);
-        if lato == 0 || lato >= l.max(a) {
+        let (nl, na) = dimensioni_con_lato(l, a, Some(lato));
+        if (nl, na) == (l, a) {
             return Ok(None);
         }
-        let f = f64::from(lato) / f64::from(l.max(a));
-        let (nl, na) = (
-            ((f64::from(l) * f).round() as u32).max(1),
-            ((f64::from(a) * f).round() as u32).max(1),
-        );
         let src = ImageBuffer::<Px<f32>, _>::from_raw(l, a, self.rgb.clone())
             .ok_or_else(|| errore("buffer non valido"))?;
         // shortcut: il ridimensionamento non si può fermare a metà, solo prima e dopo
@@ -505,6 +537,17 @@ pub fn esporta(
 
 #[cfg(test)]
 mod prove {
+    #[test]
+    fn le_misure_con_il_lato_lungo_non_ingrandiscono_mai() {
+        assert_eq!(dimensioni_con_lato(6000, 4000, None), (6000, 4000));
+        assert_eq!(dimensioni_con_lato(6000, 4000, Some(3000)), (3000, 2000));
+        assert_eq!(dimensioni_con_lato(4000, 6000, Some(1500)), (1000, 1500));
+        assert_eq!(dimensioni_con_lato(6000, 4000, Some(9000)), (6000, 4000));
+        assert_eq!(dimensioni_con_lato(6000, 4000, Some(6000)), (6000, 4000));
+        assert_eq!(dimensioni_con_lato(6000, 4000, Some(0)), (6000, 4000));
+        assert_eq!(dimensioni_con_lato(10_000, 1, Some(100)), (100, 1));
+    }
+
     #[test]
     fn l_8bit_per_tabella_torna_con_la_curva_esatta() {
         let rgb: Vec<f32> = (0..3000).map(|i| (i as f32 / 2999.0).powi(3)).collect();

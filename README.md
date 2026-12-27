@@ -5,7 +5,7 @@ Fotoritocco open source per Mac, Windows e Linux: sviluppo RAW, livelli e masche
 Stato: v0.1 in costruzione. L'app apre una cartella di RAW, JPEG, PNG e TIFF, sviluppa la foto sulla GPU mentre si
 muovono i cursori, ritaglia e raddrizza, annulla e ripete, e salva le modifiche in un file XMP accanto alla foto.
 Livelli e maschere ci sono nel motore ma non ancora nella finestra (il pannello Livelli mostra solo la base);
-mancano Ripara, le maschere con i modelli e l'esportazione dalla finestra (dalla riga di comando si può già).
+mancano Ripara e le maschere con i modelli. «Esporta…» dalla finestra scrive JPEG, TIFF e PNG con le regolazioni e il ritaglio della foto (sRGB o Display P3, lato lungo, metadati); i livelli non ci sono ancora.
 Senza argomenti l'app parte con foto pubbliche d'esempio (`crates/dodgeburn-app/demo/`).
 Aspetto: `docs/DESIGN.md`; prima schermata: `docs/riferimenti/01-regola.png` (mockup) e `01-regola-app.png` (cattura del 03/12).
 

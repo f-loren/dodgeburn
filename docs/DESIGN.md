@@ -42,8 +42,9 @@ Stanno tutti in `design/src/dodgeburn.css`, in cima. Nell'app andranno in un sol
 | accento linea | `#4aa3ff` | anello di selezione e di fuoco, maniglie del ritaglio |
 | maschera | `#ff3b30` al 50% | velo della maschera sulla foto, segno «sottrae» |
 | avviso | `#ffb020` | solo icone e stato «modifiche non salvate» |
+| errore | `#ff6961` | solo il rifiuto del foglio di esportazione e il guasto della pillola |
 
-Regole: un solo accento, usato per ciò che è selezionato o principale. Il rosso è solo la maschera. L'ambra è solo un avviso. Il vetro è scuro quanto basta perché il testo regga 4,5:1 anche sopra una zona bianca della foto; nell'app va verificato con una foto tutta bianca.
+Regole: un solo accento, usato per ciò che è selezionato o principale. Il rosso è la maschera (`#ff3b30` al 50% sulla foto) e, più chiaro, il rifiuto o il guasto dell'esportazione. L'ambra è solo un avviso. Il vetro è scuro quanto basta perché il testo regga 4,5:1 anche sopra una zona bianca della foto; nell'app va verificato con una foto tutta bianca.
 
 ### Carattere
 
@@ -134,6 +135,7 @@ Italiano, frasi normali con l'iniziale maiuscola solo alla prima parola. I pulsa
 - Carattere incluso al posto di quello di sistema (vedi sopra).
 - Dimensione e provenienza del modello nella schermata 04 sono d'esempio; anche intervalli e passi dei cursori lo sono, finché non arrivano le tabelle di Photomator (`parametri.md`).
 - Non disegnati, con la loro collocazione: nel foglio di esportazione, per TIFF e PNG la riga «Qualità» diventa «Profondità» con i segmenti 8 bit e 16 bit (S8); se la destinazione coincide con l'originale, il foglio lo rifiuta con una riga rossa sotto «Salva in» e «Esporta» resta spento (F2); un livello di pixel scelto mostra sulla foto un riquadro con otto maniglie e una per ruotare, come quello del ritaglio (§3.3, L8); «Mostra originale» tenuto premuto mostra la foto senza livelli.
+- Foglio di esportazione nell'app (27/12, scelte provvisorie di Claude da riconfermare): «Qualità» è il cursore di sempre a tutta larghezza (etichetta e valore sopra la traccia, non nella colonna delle etichette); la riga rossa del rifiuto usa un rosso più chiaro (`errore`) perché regge sul vetro scuro; «Esporta» diventa «Sostituisci» e la riga sotto «Salva in» è ambra quando il file c'è già; dopo un'esportazione riuscita la pillola dice «Esportata: nome» per sei secondi, un guasto resta con «Chiudi»; con Ritaglia aperto, «Esporta…» applica il riquadro come lasciando lo strumento. Esc chiude il foglio e Invio esporta; gli altri controlli del foglio non si raggiungono ancora con Tab.
 - Altre scene non disegnate: stati dei controlli (puntatore sopra, premuto, fuoco, valore in scrittura), tema chiaro (non previsto), finestra più stretta di 1100 px (i pannelli laterali si devono poter nascondere, da decidere come), pillola di esportazione in corso, avvisi «file accanto illeggibile» e «GPU non adatta» (stessa forma dell'avviso fisso).
 - Revisione a occhi freschi fatta una volta (revisore di Impeccable) e otto correzioni applicate; non c'è stato un secondo giro. DESIGN.md scritto a mano, senza il documentatore di Impeccable.
 - La prova con testo grande (+25%) è stata fatta sui mockup 02, 07 e 09 e regge; nell'app va rifatta.

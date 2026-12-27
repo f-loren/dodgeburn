@@ -6,12 +6,14 @@
 //! partono dalla ricetta nel file XMP accanto (o dai valori di partenza), la foto si sviluppa sulla GPU a ogni
 //! modifica e la ricetta si salva nell'XMP due secondi dopo. Senza argomenti la schermata resta quella
 //! d'esempio. Dal dialogo di sistema (pulsante nel pannello Livelli, Cmd/Ctrl+O) si apre un'altra cartella.
+//! Solo per le catture: `--esporta foglio|pillola|guasto` mostra il foglio di esportazione o la pillola.
 //! `--cattura` salva la finestra quando la foto è arrivata ed esce (prove automatiche).
 //! Lasciare una foto (altra foto, altra cartella, chiusura, Esci) applica il ritaglio aperto e scrive subito; ciò
 //! che non si riesce a scrivere resta in memoria, e prima di chiudere si chiede.
 
 mod cartella;
 mod dati;
+mod esporta;
 mod formato;
 mod istogramma;
 #[cfg(target_os = "macos")]
@@ -175,6 +177,15 @@ struct Sessione {
     attesa_chiusura: Cell<Duration>,
     /// si è scelto «Chiudi senza salvare»
     abbandona: Cell<bool>,
+    /// l'esportazione che si sta scrivendo su un thread, e il timer che ne aspetta la fine
+    esportazione: RefCell<Option<esporta::Lavoro>>,
+    attesa_esporta: slint::Timer,
+    /// la pillola dopo un'esportazione riuscita si toglie da sola
+    nota_esporta: slint::Timer,
+    /// l'ultima cartella di arrivo, finché l'app è aperta
+    cartella_esporta: RefCell<Option<PathBuf>>,
+    /// il formato del foglio di esportazione l'ultima volta che si è guardato: cambiando, cambia l'estensione
+    formato_visto: Cell<i32>,
 }
 
 impl Sessione {
@@ -250,8 +261,14 @@ impl Sessione {
             non_aperta: Default::default(),
             attesa_chiusura: Cell::new(ATTESA_CHIUSURA),
             abbandona: Cell::new(false),
+            esportazione: Default::default(),
+            attesa_esporta: slint::Timer::default(),
+            nota_esporta: slint::Timer::default(),
+            cartella_esporta: Default::default(),
+            formato_visto: Cell::new(0),
         });
         ritaglia::collega(ui, &s);
+        esporta::collega(ui, &s);
         // senza foto vera lo strumento lavora sull'immagine d'esempio
         let dimensioni = ui.get_foto().size();
         s.ritaglio_nuova_foto(
@@ -303,7 +320,7 @@ impl Sessione {
     fn sotto_il_foglio(&self) -> bool {
         self.ui
             .upgrade()
-            .is_some_and(|ui| !ui.get_conferma().is_empty())
+            .is_some_and(|ui| !ui.get_conferma().is_empty() || ui.get_esporta_aperto())
     }
 
     /// Mette la foto aperta al posto della precedente: cursori dalla sua ricetta, nuovo sviluppo.
@@ -445,6 +462,7 @@ impl Sessione {
             self.spedisci(&a.percorso); // si riprova
         }
         self.aggiorna_stato();
+        self.aggiorna_esporta();
     }
 
     /// Porta i cursori ai valori di `r`; con `centro_nuovo` la Temperatura cambia anche il suo centro (foto nuova).
@@ -754,14 +772,30 @@ impl Sessione {
         }
         self.salva_tutto();
         // il testo prima di toccare la finestra: se mostrarla fa girare il ciclo, un timer trova `sospese` libera
-        let testo = {
+        let esporta = self.esporta_in_corso();
+        let (titolo, azione, testo) = {
             let sospese = self.sospese.borrow();
-            if sospese.is_empty() {
-                return true;
+            match (sospese.is_empty(), esporta) {
+                (true, false) => return true,
+                (true, true) => (
+                    "Esportazione in corso",
+                    "Chiudi e ferma",
+                    "Chiudendo l'esportazione si ferma e il file non viene scritto.".to_string(),
+                ),
+                (false, _) => {
+                    let t = salvataggio::testo_conferma(sospese.values());
+                    let t = if esporta {
+                        format!("{t} L'esportazione in corso si ferma.")
+                    } else {
+                        t
+                    };
+                    ("Modifiche non salvate", "Chiudi senza salvare", t)
+                }
             }
-            salvataggio::testo_conferma(sospese.values())
         };
         if let Some(ui) = self.ui.upgrade() {
+            ui.set_conferma_titolo(titolo.into());
+            ui.set_conferma_azione(azione.into());
             ui.set_conferma(testo.into());
             ui.window().set_minimized(false); // con Esci la finestra può essere ridotta a icona
         }
@@ -1177,7 +1211,7 @@ fn main() {
     let (mut percorso, mut cattura, mut valori, mut misura) =
         (None, None, Vec::new(), (1440.0, 900.0));
     let mut ritaglia_riga = None;
-    let (mut stato, mut avviso, mut conferma) = (None, None, None);
+    let (mut stato, mut avviso, mut conferma, mut esporta) = (None, None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1197,6 +1231,8 @@ fn main() {
             // per le catture: l'avviso fisso e la conferma di chiusura, che senza scrivere non compaiono
             "--avviso" => avviso = args.next(),
             "--conferma" => conferma = args.next(),
+            // per le catture: il foglio di esportazione («foglio»), la pillola in corso o quella di un guasto
+            "--esporta" => esporta = args.next(),
             "--imposta" => {
                 valori = args
                     .next()
@@ -1257,6 +1293,28 @@ fn main() {
     if let Some(testo) = conferma {
         ui.set_conferma(testo.into());
     }
+    if let Some(cosa) = esporta {
+        let g = ui.global::<Esportatore>();
+        match cosa.as_str() {
+            "pillola" => {
+                (
+                    g.set_in_corso(true),
+                    g.set_pillola("Esportazione in corso…".into()),
+                )
+                    .0
+            }
+            "guasto" => {
+                (
+                    g.set_guasto(true),
+                    g.set_pillola(
+                        "Esportazione non riuscita: Permission denied (os error 13)".into(),
+                    ),
+                )
+                    .0
+            }
+            _ => sessione.apri_foglio(),
+        }
+    }
     let timer = slint::Timer::default();
     if let Some(file) = cattura {
         // dimensione fissa: la cattura non deve dipendere dallo schermo della macchina
@@ -1292,6 +1350,7 @@ fn main() {
     if !sessione.abbandona.get() {
         sessione.salva_tutto();
     }
+    sessione.ferma_e_aspetta(Duration::from_secs(2));
     esito.unwrap();
 }
 
@@ -3942,5 +4001,250 @@ mod prove {
         assert_eq!(ui.get_nome_file(), "b.jpg");
         s.cartella_arrivata();
         assert_eq!(ui.get_nome_file(), "x.jpg");
+    }
+
+    // --- Esporta… ---
+
+    /// Una sessione su `a.jpg` e `b.jpg` che esporta in `fuori`, senza scrivere ricette accanto alle foto.
+    fn per_esportare(nome: &str) -> (Finestra, Rc<Sessione>, PathBuf, PathBuf) {
+        let d = cartella_di_prova(nome, &["a.jpg", "b.jpg"]);
+        let fuori =
+            std::env::temp_dir().join(format!("dodgeburn-fuori-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fuori);
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(d.join("a.jpg"), motore.clone(), false).unwrap();
+        let s = Sessione::nuova(
+            &ui,
+            Some(aperta),
+            cartella::apri(&d).ok(),
+            Some(motore),
+            false,
+        );
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        ui.show().unwrap();
+        gira();
+        *s.cartella_esporta.borrow_mut() = Some(fuori.clone());
+        (ui, s, d, fuori)
+    }
+
+    /// Aspetta che il thread dell'esportazione finisca e ne raccoglie l'esito, come farebbe il timer.
+    fn finita(s: &Rc<Sessione>) {
+        let limite = Instant::now() + Duration::from_secs(120);
+        while s.esporta_in_corso() {
+            assert!(Instant::now() < limite, "l'esportazione non finisce");
+            std::thread::sleep(Duration::from_millis(10));
+            s.esportazione_arrivata();
+        }
+    }
+
+    fn pillola(ui: &Finestra) -> String {
+        ui.global::<Esportatore>().get_pillola().to_string()
+    }
+
+    #[test]
+    fn esporta_scrive_la_foto_con_regolazioni_ritaglio_e_misure_scelte() {
+        let (ui, s, d, fuori) = per_esportare("esporta");
+        let g = ui.global::<Esportatore>();
+        assert_ne!(cursore(&ui, "Esporta…").accessible_enabled(), Some(false));
+        imposta(&ui, &s.modelli, "Esposizione", 1.0);
+        g.invoke_apri();
+        assert!(ui.get_esporta_aperto());
+        assert_eq!(g.get_titolo(), "Esporta a.jpg");
+        assert_eq!(g.get_nome(), "a.jpg");
+        assert_eq!(g.get_misure(), "2.880 × 1.800 px");
+        // il formato cambia l'estensione; il lato lungo cambia le misure
+        g.set_formato(2);
+        g.invoke_cambiato();
+        assert_eq!(g.get_nome(), "a.png");
+        g.set_formato(0);
+        g.invoke_cambiato();
+        assert_eq!(g.get_nome(), "a.jpg");
+        g.set_lato(3);
+        g.invoke_cambiato();
+        assert_eq!(g.get_misure(), "2.048 × 1.280 px");
+        g.set_nome("scelta".into());
+        g.invoke_cambiato();
+        g.invoke_esporta();
+        assert!(!ui.get_esporta_aperto());
+        assert!(s.esporta_in_corso());
+        assert_eq!(pillola(&ui), "Esportazione in corso…");
+        assert_eq!(cursore(&ui, "Esporta…").accessible_enabled(), Some(false));
+        finita(&s);
+        let file = fuori.join("scelta.jpg");
+        assert_eq!(pillola(&ui), "Esportata: scelta.jpg");
+        assert_ne!(cursore(&ui, "Esporta…").accessible_enabled(), Some(false));
+        let fuori_img = immagine::apri(&file).unwrap();
+        assert_eq!((fuori_img.larghezza, fuori_img.altezza), (2048, 1280));
+        // +1 EV: più chiara dell'originale ridotto allo stesso modo
+        let media = |i: &immagine::Immagine| i.rgb.iter().sum::<f32>() / i.rgb.len() as f32;
+        let prima = immagine::apri(&d.join("a.jpg")).unwrap();
+        assert!(
+            media(&fuori_img) > 1.3 * media(&prima),
+            "{} contro {}",
+            media(&fuori_img),
+            media(&prima)
+        );
+        // e non resta nessun temporaneo
+        let nomi: Vec<_> = std::fs::read_dir(&fuori)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(nomi, ["scelta.jpg"]);
+        // un secondo giro: ritaglio, PNG a 16 bit, senza metadati, con la pillola che si toglie da sola
+        s.ritaglio.borrow_mut().applicato = Some(Ritaglio {
+            cx: 1000.0,
+            cy: 900.0,
+            larghezza: 800.0,
+            altezza: 600.0,
+            ..Ritaglio::intero(2880, 1800)
+        });
+        g.invoke_apri();
+        assert_eq!(
+            g.get_misure(),
+            "800 × 600 px",
+            "le misure sono quelle del ritaglio"
+        );
+        g.set_formato(2);
+        g.set_profondita(1);
+        g.set_profilo(1);
+        g.set_metadati(1);
+        g.set_lato(0);
+        g.invoke_cambiato();
+        g.invoke_esporta();
+        finita(&s);
+        let png = immagine::apri(&fuori.join("a.png")).unwrap();
+        assert_eq!((png.larghezza, png.altezza), (800, 600));
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(7));
+        assert_eq!(pillola(&ui), "", "la nota si toglie da sola");
+    }
+
+    #[test]
+    fn esporta_rifiuta_un_originale_e_per_un_file_che_c_e_gia_chiede_di_sostituirlo() {
+        let (ui, s, d, _fuori) = per_esportare("esporta-rifiuti");
+        let g = ui.global::<Esportatore>();
+        *s.cartella_esporta.borrow_mut() = Some(d.clone());
+        g.invoke_apri();
+        // nella cartella delle foto il nome proposto è l'originale stesso
+        assert_eq!(g.get_nome(), "a.jpg");
+        assert!(!g.get_si_puo());
+        assert!(g.get_rifiuto().contains("originale"), "{}", g.get_rifiuto());
+        g.invoke_esporta();
+        assert!(!s.esporta_in_corso(), "su un originale non si parte");
+        // un altro originale, con un altro nome dello stesso file
+        g.set_nome("../a.jpg".into());
+        g.invoke_cambiato();
+        assert!(!g.get_si_puo(), "il nome non può avere cartelle");
+        g.set_nome("".into());
+        g.invoke_cambiato();
+        assert!(!g.get_si_puo());
+        // un nome nuovo va
+        g.set_nome("nuova".into());
+        g.invoke_cambiato();
+        assert!(g.get_si_puo() && !g.get_sostituisce() && g.get_rifiuto().is_empty());
+        // uno che c'è già (non originale): si sostituisce solo dicendolo
+        std::fs::write(d.join("nuova.jpg"), b"vecchio").unwrap();
+        g.invoke_cambiato();
+        assert!(g.get_si_puo() && g.get_sostituisce());
+        assert!(!g.get_richiamo().is_empty());
+        g.invoke_esporta();
+        finita(&s);
+        assert!(
+            std::fs::metadata(d.join("nuova.jpg")).unwrap().len() > 1000,
+            "sostituito"
+        );
+        // gli originali sono intatti
+        assert_eq!(
+            std::fs::read(d.join("a.jpg")).unwrap(),
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/demo/hero.jpg")).unwrap()
+        );
+    }
+
+    #[test]
+    fn fermare_l_esportazione_non_lascia_nulla_e_la_pillola_sparisce() {
+        let (ui, s, _d, fuori) = per_esportare("esporta-ferma");
+        let g = ui.global::<Esportatore>();
+        g.invoke_apri();
+        g.invoke_esporta();
+        assert!(s.esporta_in_corso());
+        g.invoke_ferma();
+        assert_eq!(pillola(&ui), "Interruzione in corso…");
+        finita(&s);
+        assert_eq!(pillola(&ui), "");
+        assert!(!g.get_guasto());
+        let resta = std::fs::read_dir(&fuori).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(resta, 0, "né il file né il temporaneo");
+    }
+
+    #[test]
+    fn un_guasto_resta_in_pillola_finche_non_si_chiude() {
+        let (ui, s, _d, fuori) = per_esportare("esporta-guasto");
+        let g = ui.global::<Esportatore>();
+        // la cartella di arrivo è un file: non si può creare
+        std::fs::write(&fuori, b"non sono una cartella").unwrap();
+        g.invoke_apri();
+        g.invoke_esporta();
+        finita(&s);
+        assert!(g.get_guasto());
+        assert!(
+            pillola(&ui).starts_with("Esportazione non riuscita: "),
+            "{}",
+            pillola(&ui)
+        );
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(30));
+        assert!(g.get_guasto(), "un guasto non si toglie da solo");
+        g.invoke_chiudi_pillola();
+        assert_eq!(pillola(&ui), "");
+        assert_ne!(cursore(&ui, "Esporta…").accessible_enabled(), Some(false));
+        std::fs::remove_file(&fuori).unwrap();
+    }
+
+    #[test]
+    fn il_foglio_di_esportazione_e_un_foglio_esc_lo_chiude_e_niente_va_alla_foto_sotto() {
+        use slint::platform::Key;
+        let (ui, s, _d, _fuori) = per_esportare("esporta-foglio");
+        let g = ui.global::<Esportatore>();
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        g.invoke_apri();
+        gira();
+        // né annulla, né cambio foto, né pannelli nascosti, né cursori
+        con_tasti(&ui, true, false, "z");
+        premi(&ui, Key::PageDown);
+        premi(&ui, Key::Tab);
+        imposta(&ui, &s.modelli, "Esposizione", 1.5);
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        assert_eq!(ui.get_nome_file(), "a.jpg");
+        assert!(!ui.get_alterna());
+        assert!(ui.get_esporta_aperto());
+        premi(&ui, Key::Escape);
+        assert!(!ui.get_esporta_aperto());
+        assert!(!s.esporta_in_corso());
+        // chiuso, Cmd+Z torna a funzionare
+        con_tasti(&ui, true, false, "z");
+        assert_eq!(valore(&s, "Esposizione"), 0.0);
+        // Invio nel foglio esporta
+        g.invoke_apri();
+        gira();
+        premi(&ui, Key::Return);
+        assert!(s.esporta_in_corso());
+        finita(&s);
+    }
+
+    #[test]
+    fn chiudendo_durante_l_esportazione_si_chiede_e_poi_si_ferma_senza_lasciare_nulla() {
+        let (ui, s, _d, fuori) = per_esportare("esporta-chiudi");
+        let g = ui.global::<Esportatore>();
+        g.invoke_apri();
+        g.invoke_esporta();
+        assert!(!s.puo_chiudere(), "si chiede prima");
+        assert_eq!(ui.get_conferma_titolo(), "Esportazione in corso");
+        assert_eq!(ui.get_conferma_azione(), "Chiudi e ferma");
+        s.ferma_e_aspetta(Duration::from_secs(30));
+        assert!(!s.esporta_in_corso());
+        let resta = std::fs::read_dir(&fuori).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(resta, 0, "né il file né il temporaneo");
+        // finita l'esportazione, chiudere non chiede più niente
+        assert!(s.puo_chiudere());
     }
 }
