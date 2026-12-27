@@ -122,7 +122,19 @@ enum Letto {
     Illeggibile,
 }
 
+/// Il testo è un XML ben formato dall'inizio alla fine. Serve perché `xmp_toolkit` accetta anche un file tronco e
+/// ne legge quello che c'è: una ricetta a metà passerebbe per buona. Un file di soli spazi non ha niente da
+/// perdere; uno di 0 byte è un salvataggio mai arrivato sul disco.
+fn intero(testo: &str) -> bool {
+    // gli zeri in coda sono il riempimento di certi programmi
+    let xml = testo.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    !testo.is_empty() && (xml.is_empty() || roxmltree::Document::parse(xml).is_ok())
+}
+
 fn analizza(testo: &str) -> Letto {
+    if !intero(testo) {
+        return Letto::Illeggibile;
+    }
     let Ok(meta) = testo.parse::<XmpMeta>() else {
         return Letto::Illeggibile;
     };
@@ -247,41 +259,48 @@ fn pulisci_temporanei(file: &Path) {
 /// Scrive la ricetta nel blocco di Dodgeburn di `foto.xmp`, lasciando il resto del file com'è. Rifiuta di
 /// riscrivere un file di una versione più nuova; uno illeggibile lo mette da parte e ne scrive uno nuovo.
 pub fn salva(foto: &Path, ricetta: &Ricetta) -> Result<(), Errore> {
+    salva_io(foto, ricetta).map_err(errore)
+}
+
+/// Come `salva`, ma l'errore tiene il suo genere (cartella in sola lettura, disco pieno, permessi): chi mostra
+/// l'avviso deve poter dire che cosa è successo.
+pub fn salva_io(foto: &Path, ricetta: &Ricetta) -> std::io::Result<()> {
+    use std::io::Error;
     let file = percorso(foto);
     let esistente = match fs::read(&file) {
         Ok(b) => Some(String::from_utf8(b).ok()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(errore(e)),
+        Err(e) => return Err(e),
     };
     let mut meta = match esistente {
-        None => XmpMeta::new().map_err(errore)?,
+        None => XmpMeta::new().map_err(Error::other)?,
         Some(testo) => match testo.as_deref().map(analizza) {
             Some(Letto::Blocco { versione, .. }) if versione > VERSIONE => {
-                return Err(errore(format!(
+                return Err(Error::other(format!(
                     "{} è di una versione più nuova di Dodgeburn: non lo riscrivo",
                     file.display()
                 )));
             }
             Some(Letto::Illeggibile) | None => {
-                metti_da_parte(&file)?;
-                XmpMeta::new().map_err(errore)?
+                metti_da_parte(&file).map_err(Error::other)?;
+                XmpMeta::new().map_err(Error::other)?
             }
             Some(_) => testo
                 .as_deref()
                 .and_then(|t| t.parse().ok())
-                .ok_or_else(|| errore("XMP illeggibile"))?,
+                .ok_or_else(|| Error::other("XMP illeggibile"))?,
         },
     };
-    XmpMeta::register_namespace(NS, "dodgeburn").map_err(errore)?;
+    XmpMeta::register_namespace(NS, "dodgeburn").map_err(Error::other)?;
     let mut r = ricetta.regolazioni;
-    let livelli = livelli_in_testo(&ricetta.livelli)?;
+    let livelli = livelli_in_testo(&ricetta.livelli).map_err(Error::other)?;
     let ritaglio = ricetta
         .ritaglio
-        .map(|r| serde_json::to_string(&r).map_err(errore))
+        .map(|r| serde_json::to_string(&r).map_err(Error::other))
         .transpose()?;
     let scrivi = |meta: &mut XmpMeta, nome: &str, v: String| {
         meta.set_property(NS, nome, &XmpValue::new(v))
-            .map_err(errore)
+            .map_err(Error::other)
     };
     scrivi(&mut meta, "Versione", VERSIONE.to_string())?;
     for (nome, v) in campi(&mut r) {
@@ -291,7 +310,7 @@ pub fn salva(foto: &Path, ricetta: &Ricetta) -> Result<(), Errore> {
     for (nome, testo) in [("Ritaglio", ritaglio), ("Livelli", Some(livelli))] {
         match testo.filter(|t| t != "[]") {
             Some(t) => scrivi(&mut meta, nome, t)?,
-            None => meta.delete_property(NS, nome).map_err(errore)?,
+            None => meta.delete_property(NS, nome).map_err(Error::other)?,
         }
     }
     let testo = meta.to_string();
@@ -306,7 +325,7 @@ pub fn salva(foto: &Path, ricetta: &Ricetta) -> Result<(), Errore> {
     })();
     if let Err(e) = scritto {
         let _ = fs::remove_file(&temp);
-        return Err(errore(e));
+        return Err(e);
     }
     Ok(())
 }
@@ -580,6 +599,58 @@ mod prove {
         salva(&foto, &ricetta()).unwrap();
         assert_eq!(apri(&foto).unwrap(), Esito::Letta(ricetta()));
         assert_eq!(fs::read(&copia).unwrap(), &intero[..intero.len() / 2]);
+    }
+
+    /// Un XMP di darktable ridotto al minimo, con il prefisso `rdf` e con un altro.
+    fn di_darktable(rdf: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n \
+             <{rdf}:RDF xmlns:{rdf}=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  \
+             <{rdf}:Description {rdf}:about=\"\" xmlns:darktable=\"http://darktable.sf.net/\" darktable:history_end=\"3\">\n   \
+             <darktable:history><{rdf}:Seq><{rdf}:li darktable:num=\"0\"/></{rdf}:Seq></darktable:history>\n  \
+             </{rdf}:Description>\n </{rdf}:RDF>\n</x:xmpmeta>\n"
+        )
+    }
+
+    #[test]
+    fn nessun_taglio_di_un_file_accanto_passa_per_intero() {
+        let d = cartella("tagli");
+        let foto = d.join("IMG.NEF");
+        salva(&foto, &con_tutto()).unwrap();
+        let nostro = fs::read_to_string(percorso(&foto)).unwrap();
+        assert!(matches!(analizza(&nostro), Letto::Blocco { .. }));
+        for intero in [nostro, di_darktable("rdf"), di_darktable("r")] {
+            let tutto = intero.trim_end().len();
+            let passati: Vec<_> = (0..tutto)
+                .filter(|&n| intero.is_char_boundary(n))
+                .filter(|&n| !matches!(analizza(&intero[..n]), Letto::Illeggibile))
+                .collect();
+            assert!(passati.is_empty(), "{} tagli letti: {passati:?}", passati.len());
+        }
+    }
+
+    #[test]
+    fn un_xmp_intero_di_un_altro_programma_si_legge_con_ogni_contorno() {
+        for rdf in ["rdf", "r"] {
+            let xmp = di_darktable(rdf);
+            let corpo = xmp.split_once('\n').unwrap().1;
+            let pacchetto = format!(
+                "\u{feff}<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n{corpo}{}<?xpacket end=\"w\"?>",
+                " ".repeat(2000)
+            );
+            for testo in [xmp.clone(), pacchetto, format!("\u{feff}{xmp}"), "  \n ".into()] {
+                assert!(matches!(analizza(&testo), Letto::SenzaBlocco), "{testo}");
+            }
+        }
+    }
+
+    #[test]
+    fn un_file_di_zero_byte_si_mette_da_parte() {
+        let d = cartella("vuoto");
+        let foto = d.join("IMG.NEF");
+        fs::write(percorso(&foto), b"").unwrap();
+        assert!(matches!(apri(&foto).unwrap(), Esito::Illeggibile { .. }));
     }
 
     #[test]

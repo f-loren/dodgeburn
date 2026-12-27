@@ -12,6 +12,8 @@ pollster.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
 moxcms = "0.8"
 xmp_toolkit = "1.12"
+# controllo di buona forma dei file accanto; è già compilato per l'interfaccia
+roxmltree = "0.21"
 rawler = "0.8.0"
 kamadak-exif = "0.6"
 serde = { version = "1", features = ["derive"] }

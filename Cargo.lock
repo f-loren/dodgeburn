@@ -1204,6 +1204,7 @@ dependencies = [
  "moxcms",
  "pollster 0.4.0",
  "rawler",
+ "roxmltree",
  "serde",
  "serde_json",
  "wgpu",
