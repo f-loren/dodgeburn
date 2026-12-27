@@ -232,25 +232,47 @@ impl Sessione {
     /// Cambia lo strumento: aprendo Ritaglia parte dal ritaglio applicato (o dalla foto intera) e la finestra
     /// mostra la foto intera; lasciandolo, quello che si è fatto diventa il ritaglio della foto.
     pub fn strumento_scelto(self: &Rc<Self>, strumento: i32) {
-        let mut chiude = false;
-        {
+        if strumento == 1 {
             let mut st = self.ritaglio.borrow_mut();
-            let (l, a) = st.originale;
-            if strumento == 1 && st.in_modifica.is_none() {
-                st.in_modifica = Some(st.applicato.unwrap_or_else(|| Ritaglio::intero(l, a)));
-            } else if strumento != 1 && st.in_modifica.is_some() {
-                let r = st.in_modifica.take().unwrap();
-                st.applicato = (!r.e_intero(l, a)).then_some(r);
-                chiude = true;
-            } else {
+            if st.in_modifica.is_some() {
                 return;
             }
+            let (l, a) = st.originale;
+            st.in_modifica = Some(st.applicato.unwrap_or_else(|| Ritaglio::intero(l, a)));
+        } else if !self.ritaglio_applica() {
+            return;
         }
         self.ritaglio_aggiorna();
         self.mostra();
-        if chiude {
+    }
+
+    /// Il riquadro in modifica diventa il ritaglio della foto (un passo di cronologia solo se è cambiato); dice se
+    /// lo strumento era aperto.
+    pub fn ritaglio_applica(self: &Rc<Self>) -> bool {
+        let cambiato = {
+            let mut st = self.ritaglio.borrow_mut();
+            let (l, a) = st.originale;
+            let Some(r) = st.in_modifica.take() else {
+                return false;
+            };
+            let nuovo = (!r.e_intero(l, a)).then_some(r);
+            std::mem::replace(&mut st.applicato, nuovo) != nuovo
+        };
+        if cambiato {
             self.registra(None);
         }
+        true
+    }
+
+    /// Esc in Ritaglia: il riquadro si butta e la foto resta con il ritaglio che aveva.
+    fn ritaglio_scarta(&self) {
+        if self.ritaglio.borrow_mut().in_modifica.take().is_none() {
+            return;
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_strumento(0);
+        }
+        self.mostra();
     }
 
     /// Porta in finestra il riquadro, l'angolo, il rapporto e le misure.
@@ -306,6 +328,8 @@ pub fn collega(ui: &Finestra, s: &Rc<Sessione>) {
     let g = ui.global::<Ritagliatore>();
     let dentro = s.clone();
     g.on_strumento_scelto(move |n| dentro.strumento_scelto(n));
+    let dentro = s.clone();
+    g.on_scarta(move || dentro.ritaglio_scarta());
     let dentro = s.clone();
     g.on_inizio(move |_| {
         let mut st = dentro.ritaglio.borrow_mut();

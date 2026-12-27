@@ -1,16 +1,23 @@
 //! Finestra di Dodgeburn. Schermata 01 (Regola).
+//! Solo per le catture: `--avviso testo` e `--conferma testo` mostrano l'avviso fisso e la conferma di chiusura.
 //! `dodgeburn-app [cartella|foto] [--imposta Nome=valore,...] [--cattura file.png] [--dimensione LxA] [--cassetto]`: con una cartella (o una
-//! foto, che apre la sua cartella) la striscia mostra le foto e si può passare dall'una all'altra; i cursori
+//! foto, che apre la sua cartella) la striscia mostra le foto e si può passare dall'una all'altra (un clic, o PagSu e
+//! PagGiù); i cursori
 //! partono dalla ricetta nel file XMP accanto (o dai valori di partenza), la foto si sviluppa sulla GPU a ogni
 //! modifica e la ricetta si salva nell'XMP due secondi dopo. Senza argomenti la schermata resta quella
 //! d'esempio. Dal dialogo di sistema (pulsante nel pannello Livelli, Cmd/Ctrl+O) si apre un'altra cartella.
 //! `--cattura` salva la finestra quando la foto è arrivata ed esce (prove automatiche).
+//! Lasciare una foto (altra foto, altra cartella, chiusura, Esci) applica il ritaglio aperto e scrive subito; ciò
+//! che non si riesce a scrivere resta in memoria, e prima di chiudere si chiede.
 
 mod cartella;
 mod dati;
 mod formato;
 mod istogramma;
+#[cfg(target_os = "macos")]
+mod mac;
 mod ritaglia;
+mod salvataggio;
 mod sviluppo;
 
 use cartella::Elenco;
@@ -21,6 +28,7 @@ use dodgeburn_motore::immagine;
 use dodgeburn_motore::livelli::Livello as LivelloMotore;
 use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::sidecar::{self, Esito, Ricetta};
+use salvataggio::{CAMBIATO, Causa, Fila, ILLEGGIBILE, ILLEGGIBILE_IN_MEMORIA, Scritta, da_dire};
 use slint::{ComponentHandle, Model, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -29,6 +37,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 use sviluppo::{Lavoratore, Sviluppo};
 
 slint::include_modules!();
@@ -36,10 +45,12 @@ slint::include_modules!();
 type Modelli = Rc<[Rc<VecModel<Parametro>>; 3]>;
 
 /// Quanto aspettare dopo l'ultima modifica prima di scrivere la ricetta (SPEC §3.7).
-const ATTESA_SALVATAGGIO: std::time::Duration = std::time::Duration::from_secs(2);
+const ATTESA_SALVATAGGIO: Duration = Duration::from_secs(2);
+/// Quanto la chiusura aspetta le scritture in fila prima di chiedere (un disco lento non blocca la finestra).
+const ATTESA_CHIUSURA: Duration = Duration::from_secs(5);
 
-/// Il risultato di aprire una foto, con l'avviso da mostrare.
-type Aperta = Result<(Apertura, Option<&'static str>), String>;
+/// Il risultato di aprire una foto.
+type Aperta = Result<Apertura, String>;
 
 /// Una foto aperta: lo sviluppo, dove sta e da quale ricetta si parte.
 struct Apertura {
@@ -49,47 +60,50 @@ struct Apertura {
     iniziale: Ricetta,
     /// ISO, focale, diaframma e tempo letti dagli EXIF
     scatto: Scatto,
-    /// false per una ricetta di una versione più nuova, per una cartella illeggibile e per le catture
+    /// false se il file accanto non va riscritto (`blocco`) e per le catture
     salva: bool,
+    /// perché il file accanto non si riscrive: di una versione più nuova, o illeggibile
+    blocco: Option<Causa>,
 }
 
-/// Apre la foto e la ricetta accanto: letta, messa da parte se illeggibile, in sola lettura se di una versione
-/// più nuova. Con `puo_salvare` falso (le catture) non si scrive mai. Restituisce anche l'avviso da mostrare.
+/// Apre la foto e la ricetta accanto: letta, messa da parte se illeggibile (e lo si ricorda per dirlo), in sola
+/// lettura se di una versione più nuova. Con `puo_salvare` falso (le catture) si legge e basta.
 fn apri_foto(percorso: PathBuf, motore: Arc<Motore>, puo_salvare: bool) -> Aperta {
     let sviluppo =
         Sviluppo::apri(&percorso, motore).map_err(|e| format!("{}: {e}", percorso.display()))?;
-    let (iniziale, salva, avviso) = match sidecar::apri(&percorso) {
-        Ok(Esito::Nuovo) => (Ricetta::default(), true, None),
-        Ok(Esito::Letta(r)) => (r, true, None),
-        Ok(Esito::PiuNuova(r)) => (
-            r,
-            false,
-            Some("Ricetta di una versione più nuova: sola lettura"),
-        ),
+    let letto = if puo_salvare {
+        sidecar::apri(&percorso)
+    } else {
+        sidecar::leggi(&percorso)
+    };
+    let (iniziale, blocco) = match letto {
+        Ok(Esito::Nuovo) => (Ricetta::default(), None),
+        Ok(Esito::Letta(r)) => (r, None),
+        Ok(Esito::PiuNuova(r)) => (r, Some(Causa::PiuNuova)),
         Ok(Esito::Illeggibile { copia }) => {
-            eprintln!(
-                "avviso: file accanto illeggibile, conservato in {}",
-                copia.display()
-            );
-            (
-                Ricetta::default(),
-                true,
-                Some("File accanto illeggibile, conservato in copia"),
-            )
+            if puo_salvare {
+                eprintln!(
+                    "avviso: file accanto illeggibile, conservato in {}",
+                    copia.display()
+                );
+                da_dire().insert(percorso.clone(), ILLEGGIBILE);
+            }
+            (Ricetta::default(), None)
         }
         Err(e) => {
             eprintln!("errore: {e}");
-            (Ricetta::default(), false, Some("Modifiche non salvate"))
+            (Ricetta::default(), Some(Causa::NonLeggibile))
         }
     };
-    let apertura = Apertura {
+    let blocco = blocco.filter(|_| puo_salvare);
+    Ok(Apertura {
         sviluppo,
         scatto: exif::leggi(&percorso).unwrap_or_default(),
         percorso,
         iniziale,
-        salva: salva && puo_salvare,
-    };
-    Ok((apertura, avviso))
+        salva: blocco.is_none() && puo_salvare,
+        blocco,
+    })
 }
 
 /// Le foto della cartella aperta e il filo che ne fa le miniature.
@@ -101,14 +115,15 @@ struct Raccolta {
     ferma: Arc<AtomicBool>,
 }
 
-/// Una cartella nuova, pronta a sostituire quella aperta: l'elenco, la prima foto con il suo avviso e il motore.
-type Nuova = (Elenco, Apertura, Option<&'static str>, Arc<Motore>);
+/// Una cartella nuova, pronta a sostituire quella aperta: l'elenco, la prima foto e il motore.
+type Nuova = (Elenco, Apertura, Arc<Motore>);
 
 /// La foto che si sta modificando.
 struct Corrente {
     lavoratore: Option<Rc<Lavoratore>>,
     percorso: Option<PathBuf>,
     salva: bool,
+    blocco: Option<Causa>,
     /// indice nella striscia
     indice: usize,
     /// i kelvin al centro del cursore Temperatura per la foto corrente
@@ -127,8 +142,8 @@ struct Sessione {
     attesa: slint::Timer,
     /// l'ultima foto chiesta con un clic, se non è ancora arrivata
     voluta: Cell<Option<usize>>,
-    /// lo stato di salvataggio da rimettere se la richiesta si annulla
-    stato_prima: RefCell<slint::SharedString>,
+    /// l'ultima chiesta che non si è aperta: PagSu e PagGiù vanno oltre
+    fallita: Cell<Option<usize>>,
     /// manca finché non si apre una cartella
     motore: RefCell<Option<Arc<Motore>>>,
     puo_salvare: bool,
@@ -145,13 +160,28 @@ struct Sessione {
     livelli: RefCell<Vec<LivelloMotore>>,
     /// l'annulla di ogni foto aperta in questa sessione: tornando su una foto si ritrova la sua cronologia
     cronologie: RefCell<HashMap<PathBuf, Cronologia<Ricetta>>>,
+    /// il filo che scrive i file accanto
+    fila: Fila,
+    /// le foto con modifiche che non stanno (ancora) nel file: per loro vale la cronologia, non il disco
+    sospese: RefCell<HashMap<PathBuf, salvataggio::Sospesa>>,
+    /// raccoglie gli esiti mentre la fila scrive
+    scritture: slint::Timer,
+    /// l'avviso su quello che è successo al file accanto della foto corrente
+    avviso_file: Cell<&'static str>,
+    /// per ogni foto aperta, la ricetta (come la leggono i cursori) che sta nel suo file
+    nel_file: RefCell<HashMap<PathBuf, Ricetta>>,
+    /// «Foto non apribile» o «Cartella non apribile», finché non si fa altro
+    non_aperta: Cell<&'static str>,
+    attesa_chiusura: Cell<Duration>,
+    /// si è scelto «Chiudi senza salvare»
+    abbandona: Cell<bool>,
 }
 
 impl Sessione {
     /// Riempie la finestra: i dati d'esempio, oppure la cartella e la prima foto. I cursori partono dalla ricetta.
     fn nuova(
         ui: &Finestra,
-        aperta: Option<(Apertura, Option<&'static str>)>,
+        aperta: Option<Apertura>,
         elenco: Option<Elenco>,
         motore: Option<Arc<Motore>>,
         puo_salvare: bool,
@@ -194,6 +224,7 @@ impl Sessione {
                 lavoratore: None,
                 percorso: None,
                 salva: false,
+                blocco: None,
                 indice,
                 centro: dodgeburn_motore::bianco::CENTRO_DI_SERIE,
             }),
@@ -201,7 +232,7 @@ impl Sessione {
             in_arrivo: RefCell::new(None),
             attesa: slint::Timer::default(),
             voluta: Cell::new(None),
-            stato_prima: RefCell::new(Default::default()),
+            fallita: Cell::new(None),
             motore: RefCell::new(motore),
             puo_salvare,
             raccolta: RefCell::new(raccolta),
@@ -211,6 +242,14 @@ impl Sessione {
             ritaglio: Default::default(),
             livelli: Default::default(),
             cronologie: Default::default(),
+            fila: Fila::avvia(),
+            sospese: Default::default(),
+            scritture: slint::Timer::default(),
+            avviso_file: Default::default(),
+            nel_file: Default::default(),
+            non_aperta: Default::default(),
+            attesa_chiusura: Cell::new(ATTESA_CHIUSURA),
+            abbandona: Cell::new(false),
         });
         ritaglia::collega(ui, &s);
         // senza foto vera lo strumento lavora sull'immagine d'esempio
@@ -225,30 +264,131 @@ impl Sessione {
         let dentro = s.clone();
         ui.on_apri_foto(move |i| dentro.apri_indice(i as usize));
         let dentro = s.clone();
+        ui.on_sfoglia(move |passo| dentro.sfoglia(passo));
+        let dentro = s.clone();
         ui.on_scegli_cartella(move || dentro.scegli_cartella());
         let dentro = s.clone();
         ui.on_annulla(move || dentro.annulla());
         let dentro = s.clone();
         ui.on_ripeti(move || dentro.ripeti());
-        if let Some((a, avviso)) = aperta {
-            s.installa(a, avviso);
+        let dentro = s.clone();
+        ui.window().on_close_requested(move || {
+            if dentro.puo_chiudere() {
+                slint::CloseRequestResponse::HideWindow
+            } else {
+                slint::CloseRequestResponse::KeepWindowShown
+            }
+        });
+        let dentro = s.clone();
+        ui.on_chiudi_senza_salvare(move || {
+            dentro.abbandona.set(true);
+            dentro.chiudi_finestra();
+        });
+        if let Some(a) = aperta {
+            s.installa(a);
         }
         s
     }
 
+    fn chiudi_finestra(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            let _ = ui.hide();
+        }
+        // dopo un Esci fermato la finestra può essere già nascosta: il ciclo si chiude comunque
+        let _ = slint::quit_event_loop();
+    }
+
+    /// Con la conferma aperta la foto non cambia: il foglio ferma clic e tasti, non le azioni di accessibilità, un
+    /// trascinamento già cominciato né un'apertura già partita.
+    fn sotto_il_foglio(&self) -> bool {
+        self.ui
+            .upgrade()
+            .is_some_and(|ui| !ui.get_conferma().is_empty())
+    }
+
     /// Mette la foto aperta al posto della precedente: cursori dalla sua ricetta, nuovo sviluppo.
-    fn installa(self: &Rc<Self>, a: Apertura, avviso: Option<&'static str>) {
+    fn installa(self: &Rc<Self>, mut a: Apertura) {
+        self.non_aperta.set("");
+        self.fallita.set(None);
+        let mut avviso = da_dire().remove(&a.percorso).unwrap_or_default();
+        // una foto con modifiche non ancora nel file riparte da quelle in memoria, non dal disco
+        let mut sospesa = self.sospese.borrow().contains_key(&a.percorso);
+        let ricordata = self
+            .cronologie
+            .borrow()
+            .get(&a.percorso)
+            .map(|c| c.corrente().clone());
+        // il file accanto è sparito mentre si era altrove
+        let mut azzerata = false;
+        if let Some(memoria) = ricordata {
+            if !sospesa {
+                // la lettura su un altro thread può essere di prima dell'ultima scrittura: si rilegge
+                match sidecar::leggi(&a.percorso) {
+                    Ok(Esito::Letta(r)) => a.iniziale = r,
+                    esito
+                        if avviso == ILLEGGIBILE
+                            || matches!(esito, Ok(Esito::Illeggibile { .. }))
+                            || (matches!(esito, Ok(Esito::Nuovo))
+                                && memoria != Ricetta::default()
+                                && sidecar::percorso(&a.percorso).exists()) =>
+                    {
+                        // il file si è rotto, o ha perso il nostro blocco: si riscrive da quello che c'è in memoria
+                        self.nel_file.borrow_mut().remove(&a.percorso);
+                        self.sospese
+                            .borrow_mut()
+                            .entry(a.percorso.clone())
+                            .or_default();
+                        sospesa = true;
+                    }
+                    // sparito: può essere un azzeramento voluto, vale il disco
+                    Ok(Esito::Nuovo) if !sidecar::percorso(&a.percorso).exists() => {
+                        a.iniziale = Ricetta::default();
+                        azzerata = true;
+                    }
+                    // non si legge: resta la memoria, e non si scrive
+                    Err(e) => {
+                        eprintln!("errore: {e}");
+                        a.iniziale = memoria.clone();
+                        (a.salva, a.blocco) = (false, Some(Causa::NonLeggibile));
+                    }
+                    _ => {}
+                }
+            }
+            if sospesa {
+                a.iniziale = memoria;
+                if avviso == ILLEGGIBILE {
+                    avviso = ILLEGGIBILE_IN_MEMORIA;
+                }
+            }
+        }
+        let letta = a.iniziale.clone();
         let centro = a.sviluppo.centro();
         self.metti_cursori(centro, &a.iniziale.regolazioni, true);
         let Some(ui) = self.ui.upgrade() else { return };
-        ui.set_nome_file(
-            a.percorso
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-                .into(),
-        );
-        ui.set_stato_salvataggio(avviso.unwrap_or("Modifiche salvate").into());
+        let nome: slint::SharedString = a
+            .percorso
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .into();
+        ui.set_nome_file(nome.clone());
+        // un trascinamento cominciato sulla foto di prima non vale su questa
+        let presa = ui.global::<FotoInFinestra>();
+        presa.set_numero(presa.get_numero().wrapping_add(1));
+        // Di una foto vera c'è solo la base: i livelli d'esempio restano alla schermata senza foto, quelli letti
+        // accanto non si mostrano ancora. La miniatura è quella della striscia (`miniatura_arrivata`).
+        let miniatura = ui.get_striscia().row_data(self.corrente.borrow().indice);
+        let base = Livello {
+            nome: "Sviluppo".into(),
+            sotto: nome,
+            tipo: 2,
+            selezionato: true,
+            miniatura: miniatura.map(|f| f.miniatura).unwrap_or_default(),
+            ..Default::default()
+        };
+        ui.set_livelli(Rc::new(VecModel::from(vec![base])).into());
+        ui.set_zoom(Default::default()); // non c'è ancora uno zoom: un numero sarebbe falso
+        self.avviso_file.set(avviso);
         let s = &a.scatto;
         ui.set_iso(s.etichetta_iso().unwrap_or_default().into());
         ui.set_focale(s.etichetta_focale().unwrap_or_default().into());
@@ -267,22 +407,44 @@ impl Sessione {
             let mut c = self.corrente.borrow_mut();
             c.lavoratore = Some(lavoratore);
             c.percorso = Some(a.percorso.clone());
-            c.salva = a.salva;
+            // modifiche fatte senza aver potuto leggere il file (o su uno più nuovo) non lo riscrivono mai più,
+            // nemmeno se adesso si legge: butterebbero quello che c'era
+            let mai = self
+                .sospese
+                .borrow()
+                .get(&a.percorso)
+                .and_then(|s| s.causa)
+                .filter(|causa| causa.blocca());
+            c.salva = a.salva && mai.is_none();
+            c.blocco = mai.or(a.blocco);
             c.centro = centro;
         }
         // lo stato di partenza si legge dai cursori (i kelvin vanno e vengono): una cronologia di prima vale
         // solo se finisce dov'è la foto adesso
-        let partenza = self.ricetta();
-        let mut cronologie = self.cronologie.borrow_mut();
-        if cronologie
-            .get(&a.percorso)
-            .is_none_or(|c| *c.corrente() != partenza)
-        {
-            cronologie.insert(a.percorso, Cronologia::nuova(partenza));
+        if !sospesa {
+            let partenza = self.ricetta();
+            let mut cronologie = self.cronologie.borrow_mut();
+            let resta = cronologie.get_mut(&a.percorso).is_some_and(|c| {
+                // l'azzeramento è un passo in più: Annulla riporta i valori di prima
+                if azzerata {
+                    c.registra(partenza.clone(), None, Instant::now());
+                }
+                *c.corrente() == partenza
+            });
+            if !resta {
+                cronologie.insert(a.percorso.clone(), Cronologia::nuova(partenza.clone()));
+            }
+            self.nel_file
+                .borrow_mut()
+                .insert(a.percorso.clone(), partenza);
+            self.fila.letta(a.percorso.clone(), letta);
         }
-        drop(cronologie);
         self.segna_selezionata();
         self.mostra();
+        if sospesa && self.corrente.borrow().salva {
+            self.spedisci(&a.percorso); // si riprova
+        }
+        self.aggiorna_stato();
     }
 
     /// Porta i cursori ai valori di `r`; con `centro_nuovo` la Temperatura cambia anche il suo centro (foto nuova).
@@ -313,6 +475,7 @@ impl Sessione {
                 m.set_row_data(i, f);
             }
         }
+        ui.set_foto_scelta(corrente as i32);
     }
 
     fn mostra(&self) {
@@ -337,6 +500,9 @@ impl Sessione {
     }
 
     fn modifica(self: &Rc<Self>, blocco: usize, i: usize, v: f32) {
+        if self.sotto_il_foglio() {
+            return;
+        }
         let mut p = self.modelli[blocco].row_data(i).unwrap();
         p.valore = v.clamp(p.minimo, p.massimo);
         p.testo = p.testo(&self.formati[blocco][i]);
@@ -362,25 +528,245 @@ impl Sessione {
         }
     }
 
-    /// Riparte a ogni modifica: si salva due secondi dopo l'ultima, in secondo piano.
+    /// Riparte a ogni modifica: si salva due secondi dopo l'ultima, in secondo piano. Se il file accanto non va
+    /// riscritto la modifica resta in memoria.
     fn programma_salvataggio(self: &Rc<Self>) {
-        let (salva, percorso) = {
+        let (salva, blocco, percorso) = {
             let c = self.corrente.borrow();
-            (c.salva, c.percorso.clone())
+            (c.salva, c.blocco, c.percorso.clone())
         };
-        if let (true, Some(percorso)) = (salva, percorso) {
-            if let Some(ui) = self.ui.upgrade() {
-                ui.set_stato_salvataggio("Modifiche non salvate".into());
+        let Some(percorso) = percorso.filter(|_| self.puo_salvare) else {
+            return;
+        };
+        {
+            let mut sospese = self.sospese.borrow_mut();
+            let s = sospese.entry(percorso.clone()).or_default();
+            if salva {
+                s.in_attesa = true;
+            } else {
+                // una scrittura fallita prima resta da riprovare: la memoria parte dal file vero
+                s.causa = s.causa.or(blocco);
             }
+        }
+        self.non_aperta.set("");
+        if !self.togli_se_nel_file(&percorso) && salva {
             let dentro = self.clone();
             self.salvataggio.start(
                 slint::TimerMode::SingleShot,
                 ATTESA_SALVATAGGIO,
-                move || {
-                    dentro.scrivi(percorso.clone(), true);
-                },
+                move || dentro.spedisci(&percorso),
             );
         }
+        self.aggiorna_stato();
+    }
+
+    /// Se la ricetta di `percorso` è tornata quella che sta nel file e niente è in fila, non c'è più niente in sospeso.
+    fn togli_se_nel_file(&self, percorso: &Path) -> bool {
+        let uguale = self.cronologie.borrow().get(percorso).map(|c| c.corrente())
+            == self.nel_file.borrow().get(percorso);
+        let mut sospese = self.sospese.borrow_mut();
+        if !uguale || sospese.get(percorso).is_none_or(|s| s.in_volo.is_some()) {
+            return false;
+        }
+        sospese.remove(percorso);
+        // il timer è sempre quello della foto in finestra
+        if self.corrente.borrow().percorso.as_deref() == Some(percorso) {
+            self.salvataggio.stop();
+        }
+        true
+    }
+
+    /// Mette in fila la ricetta di adesso di `percorso`: quella della sua cronologia, anche se non è più in finestra.
+    fn spedisci(self: &Rc<Self>, percorso: &Path) {
+        let Some(ricetta) = self
+            .cronologie
+            .borrow()
+            .get(percorso)
+            .map(|c| c.corrente().clone())
+        else {
+            return;
+        };
+        let n = self.fila.manda(percorso.to_path_buf(), ricetta);
+        {
+            let mut sospese = self.sospese.borrow_mut();
+            let s = sospese.entry(percorso.to_path_buf()).or_default();
+            (s.in_attesa, s.in_volo) = (false, Some(n));
+        }
+        self.aggiorna_stato();
+        if !self.scritture.running() {
+            let dentro = self.clone();
+            self.scritture.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(20),
+                move || dentro.scritture_arrivate(),
+            );
+        }
+    }
+
+    fn scritture_arrivate(&self) {
+        while let Some(esito) = self.fila.esito(Duration::ZERO) {
+            self.segna_scritta(esito);
+        }
+        self.aggiorna_conferma();
+        if self.sospese.borrow().values().all(|s| s.in_volo.is_none()) {
+            self.scritture.stop();
+        }
+    }
+
+    /// La conferma aperta dice le cose come stanno adesso; se intanto tutto è stato scritto, la finestra si chiude
+    /// com'era stato chiesto.
+    fn aggiorna_conferma(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        if ui.get_conferma().is_empty() {
+            return;
+        }
+        let sospese = self.sospese.borrow();
+        if sospese.is_empty() {
+            ui.set_conferma(Default::default());
+            self.chiudi_finestra();
+        } else {
+            ui.set_conferma(salvataggio::testo_conferma(sospese.values()).into());
+        }
+    }
+
+    /// L'esito di una scrittura: il segno sulla striscia (se la foto è nella cartella aperta) e lo stato.
+    fn segna_scritta(&self, scritta: Scritta) {
+        let Scritta {
+            n,
+            foto,
+            ricetta,
+            esito,
+            persa,
+        } = scritta;
+        // quello che si credeva salvato non lo è più: la foto resta in sospeso anche annullando
+        if persa {
+            self.nel_file.borrow_mut().remove(&foto);
+        }
+        if let Ok(copia) = &esito {
+            self.nel_file.borrow_mut().insert(foto.clone(), ricetta);
+            if let Some(ui) = self.ui.upgrade()
+                && let Some(i) = self.raccolta.borrow().foto.iter().position(|p| *p == foto)
+            {
+                let m = ui.get_striscia();
+                if let Some(mut f) = m.row_data(i) {
+                    f.modificata = true;
+                    m.set_row_data(i, f);
+                }
+            }
+            if let Some(copia) = copia {
+                eprintln!(
+                    "avviso: file accanto cambiato, conservato in {}",
+                    copia.display()
+                );
+                if self.corrente.borrow().percorso.as_ref() == Some(&foto) {
+                    self.avviso_file.set(CAMBIATO);
+                } else {
+                    da_dire().insert(foto.clone(), CAMBIATO);
+                }
+            }
+        }
+        {
+            let causa = esito.err();
+            let mut sospese = self.sospese.borrow_mut();
+            // l'esito di una scrittura superata da una più nuova non dice niente
+            if let Some(s) = sospese.get_mut(&foto).filter(|s| s.in_volo == Some(n)) {
+                (s.in_volo, s.causa) = (None, causa);
+                if causa.is_none() && !s.in_attesa {
+                    sospese.remove(&foto);
+                }
+            }
+        }
+        self.togli_se_nel_file(&foto);
+        self.aggiorna_stato();
+    }
+
+    /// La riga sotto il nome del file e l'avviso fisso, per la foto in finestra.
+    fn aggiorna_stato(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let c = self.corrente.borrow();
+        let Some(percorso) = &c.percorso else { return };
+        let sospese = self.sospese.borrow();
+        let sospesa = sospese.get(percorso);
+        // mentre si apre altro la riga dice quello
+        if self.in_arrivo.borrow().is_none() && self.cartella_in_arrivo.borrow().is_none() {
+            let stato = match sospesa {
+                Some(s) if s.si_sta_salvando() => "Salvataggio…",
+                Some(_) => "Modifiche non salvate",
+                None if !self.non_aperta.get().is_empty() => self.non_aperta.get(),
+                None => "Modifiche salvate",
+            };
+            ui.set_stato_salvataggio(stato.into());
+        }
+        let avviso = sospesa
+            .and_then(|s| s.causa)
+            .or(c.blocco)
+            .map_or_else(|| self.avviso_file.get(), Causa::avviso);
+        ui.set_avviso(avviso.into());
+    }
+
+    /// Prima di lasciare la foto in finestra: il riquadro aperto diventa il suo ritaglio e quello che aspetta va
+    /// subito in fila.
+    fn lascia(self: &Rc<Self>) {
+        if self.ritaglio.borrow().aperto() {
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_strumento(0);
+            }
+            self.ritaglio_applica();
+        }
+        self.salvataggio.stop();
+        self.spedisci_se(|s| s.in_attesa);
+    }
+
+    fn spedisci_se(self: &Rc<Self>, quali: impl Fn(&salvataggio::Sospesa) -> bool) {
+        let foto: Vec<PathBuf> = self
+            .sospese
+            .borrow()
+            .iter()
+            .filter(|(_, s)| quali(s))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in &foto {
+            self.spedisci(p);
+        }
+    }
+
+    /// Applica il ritaglio aperto, manda in fila ciò che aspetta (e riprova ciò che era fallito) e aspetta la fila,
+    /// al più `attesa_chiusura`.
+    fn salva_tutto(self: &Rc<Self>) {
+        self.lascia();
+        self.spedisci_se(|s| s.in_volo.is_none() && s.causa.is_some_and(|c| !c.blocca()));
+        let limite = Instant::now() + self.attesa_chiusura.get();
+        while self.sospese.borrow().values().any(|s| s.in_volo.is_some()) {
+            let Some(esito) = self
+                .fila
+                .esito(limite.saturating_duration_since(Instant::now()))
+            else {
+                break;
+            };
+            self.segna_scritta(esito);
+        }
+    }
+
+    /// La richiesta di chiusura (finestra o Esci): se dopo aver scritto qualcosa resta fuori dal disco, si chiede.
+    fn puo_chiudere(self: &Rc<Self>) -> bool {
+        if self.abbandona.get() {
+            return true;
+        }
+        self.salva_tutto();
+        // il testo prima di toccare la finestra: se mostrarla fa girare il ciclo, un timer trova `sospese` libera
+        let testo = {
+            let sospese = self.sospese.borrow();
+            if sospese.is_empty() {
+                return true;
+            }
+            salvataggio::testo_conferma(sospese.values())
+        };
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_conferma(testo.into());
+            ui.window().set_minimized(false); // con Esci la finestra può essere ridotta a icona
+        }
+        self.mostra();
+        false
     }
 
     /// Tutto quello che si salva accanto alla foto: cursori, ritaglio applicato e livelli.
@@ -403,6 +789,9 @@ impl Sessione {
     /// Porta la foto allo stato che `passo` prende dalla cronologia. Con lo strumento Ritaglia aperto non fa nulla:
     /// il riquadro che si sta tirando entra nella cronologia solo con «Fine».
     fn torna(self: &Rc<Self>, passo: impl FnOnce(&mut Cronologia<Ricetta>) -> Option<Ricetta>) {
+        if self.sotto_il_foglio() {
+            return;
+        }
         let Some(percorso) = self.corrente.borrow().percorso.clone() else {
             return;
         };
@@ -433,71 +822,38 @@ impl Sessione {
         self.registra(None);
     }
 
-    /// Scrive la ricetta di `percorso` con i valori dei cursori, in secondo piano o subito.
-    fn scrivi(&self, percorso: PathBuf, in_secondo_piano: bool) {
-        let ricetta = self.ricetta();
-        let indice = self.corrente.borrow().indice;
-        let finestra = self.ui.clone();
-        let fatto = move |esito: Result<(), dodgeburn_motore::Errore>| {
-            if let Err(e) = &esito {
-                eprintln!("errore: ricetta non salvata: {e}");
-            }
-            let _ = finestra.upgrade_in_event_loop(move |ui| {
-                ui.set_stato_salvataggio(
-                    if esito.is_ok() {
-                        "Modifiche salvate"
-                    } else {
-                        "Modifiche non salvate"
-                    }
-                    .into(),
-                );
-                if esito.is_ok() {
-                    let m = ui.get_striscia();
-                    if let Some(mut f) = m.row_data(indice) {
-                        f.modificata = true;
-                        m.set_row_data(indice, f);
-                    }
-                }
-            });
-        };
-        if in_secondo_piano {
-            std::thread::spawn(move || fatto(sidecar::salva(&percorso, &ricetta)));
-        } else {
-            fatto(sidecar::salva(&percorso, &ricetta));
-        }
+    /// PagSu e PagGiù: la foto accanto a quella voluta (se se ne sta aprendo una) o a quella in finestra.
+    fn sfoglia(self: &Rc<Self>, passo: i32) {
+        let ultima = self.raccolta.borrow().foto.len().saturating_sub(1);
+        let da = self.voluta.get().or(self.fallita.get());
+        let da = da.unwrap_or(self.corrente.borrow().indice);
+        self.apri_indice(da.saturating_add_signed(passo as isize).min(ultima));
     }
 
     /// Il clic su una miniatura. La decodifica va su un thread e la finestra resta viva; se ne fa una sola alla volta
     /// e si ricorda solo l'ultima richiesta (`voluta`). Un clic sulla foto corrente annulla la richiesta.
     fn apri_indice(self: &Rc<Self>, i: usize) {
-        if i >= self.raccolta.borrow().foto.len() || self.motore.borrow().is_none() {
+        if i >= self.raccolta.borrow().foto.len()
+            || self.motore.borrow().is_none()
+            || self.sotto_il_foglio()
+        {
             return;
         }
+        self.non_aperta.set("");
+        self.fallita.set(None);
         if i == self.corrente.borrow().indice {
             self.voluta.set(None);
             if self.in_arrivo.borrow().is_none() {
-                self.ripristina_stato();
+                self.aggiorna_stato();
             }
             return;
         }
         self.voluta.set(Some(i));
         if self.in_arrivo.borrow().is_none() {
             if let Some(ui) = self.ui.upgrade() {
-                *self.stato_prima.borrow_mut() = ui.get_stato_salvataggio();
-                ui.set_stato_salvataggio("Apro la foto…".into());
+                ui.set_stato_salvataggio("Apertura della foto…".into());
             }
             self.avvia_apertura(i);
-        }
-    }
-
-    fn ripristina_stato(&self) {
-        if let Some(ui) = self.ui.upgrade() {
-            let stato = if self.salvataggio.running() {
-                "Modifiche non salvate".into() // un cursore mosso nel frattempo aspetta ancora di essere scritto
-            } else {
-                self.stato_prima.borrow().clone()
-            };
-            ui.set_stato_salvataggio(stato);
         }
     }
 
@@ -519,9 +875,12 @@ impl Sessione {
         );
     }
 
-    /// Se la foto in apertura è pronta: la mette in finestra (dopo aver scritto la ricetta di quella lasciata) solo
+    /// Se la foto in apertura è pronta: la mette in finestra (dopo aver mandato in fila le modifiche di quella lasciata) solo
     /// se è ancora quella voluta, altrimenti la scarta e parte la voluta, se c'è.
     fn foto_arrivata(self: &Rc<Self>) {
+        if self.sotto_il_foglio() {
+            return; // il timer riprova: la foto entra dopo «Annulla»
+        }
         let (i, esito) = {
             let attesa = self.in_arrivo.borrow();
             let Some((i, ricevi)) = attesa.as_ref() else {
@@ -540,28 +899,21 @@ impl Sessione {
             drop(esito); // superata: libera subito la memoria
             match voluta {
                 Some(k) => self.avvia_apertura(k),
-                None => self.ripristina_stato(),
+                None => self.aggiorna_stato(),
             }
             return;
         }
         self.voluta.set(None);
         match esito {
-            Ok((a, avviso)) => {
-                if self.salvataggio.running() {
-                    self.salvataggio.stop();
-                    let lasciata = self.corrente.borrow().percorso.clone();
-                    if let Some(p) = lasciata {
-                        self.scrivi(p, false);
-                    }
-                }
+            Ok(a) => {
+                self.lascia();
                 self.corrente.borrow_mut().indice = i;
-                self.installa(a, avviso);
+                self.installa(a);
             }
             Err(e) => {
                 eprintln!("errore: {e}");
-                if let Some(ui) = self.ui.upgrade() {
-                    ui.set_stato_salvataggio("Foto non apribile".into());
-                }
+                self.fallita.set(Some(i));
+                self.non_apribile("Foto non apribile");
             }
         }
     }
@@ -570,7 +922,7 @@ impl Sessione {
 impl Sessione {
     /// Il dialogo di sistema per scegliere la cartella; la scelta si apre con `apri_cartella`.
     fn scegli_cartella(self: &Rc<Self>) {
-        if self.dialogo.replace(true) {
+        if self.sotto_il_foglio() || self.dialogo.replace(true) {
             return;
         }
         // si parte dalla cartella aperta, così la prossima è spesso a due passi
@@ -601,13 +953,17 @@ impl Sessione {
     /// Apre `percorso` (cartella o foto): elenco e prima foto su un thread, la finestra resta viva. Una richiesta
     /// nuova prende il posto di quella ancora in corso.
     fn apri_cartella(self: &Rc<Self>, percorso: PathBuf) {
+        if self.sotto_il_foglio() {
+            return;
+        }
+        self.non_aperta.set("");
         let (motore, puo_salvare) = (self.motore.borrow().clone(), self.puo_salvare);
         let (invia, ricevi) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = invia.send(apri_nuova_cartella(&percorso, motore, puo_salvare));
         });
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_stato_salvataggio("Apro la cartella…".into());
+            ui.set_stato_salvataggio("Apertura della cartella…".into());
         }
         *self.cartella_in_arrivo.borrow_mut() = Some(ricevi);
         let dentro = self.clone();
@@ -619,6 +975,9 @@ impl Sessione {
     }
 
     fn cartella_arrivata(self: &Rc<Self>) {
+        if self.sotto_il_foglio() {
+            return;
+        }
         let esito = {
             let attesa = self.cartella_in_arrivo.borrow();
             let Some(ricevi) = attesa.as_ref() else {
@@ -636,26 +995,23 @@ impl Sessione {
             Ok(nuova) => self.sostituisci(nuova),
             Err(e) => {
                 eprintln!("errore: {e}");
-                if let Some(ui) = self.ui.upgrade() {
-                    ui.set_stato_salvataggio("Cartella non apribile".into());
-                }
+                self.non_apribile("Cartella non apribile");
             }
         }
     }
 
-    /// Mette la cartella nuova al posto di quella aperta: prima la ricetta della foto lasciata, poi la striscia, poi la foto.
-    fn sostituisci(self: &Rc<Self>, (e, a, avviso, motore): Nuova) {
-        let Some(ui) = self.ui.upgrade() else { return };
-        if self.salvataggio.running() {
-            self.salvataggio.stop();
-            // subito e senza `scrivi`: il suo aggiornamento della striscia arriverebbe sulla striscia nuova
-            let lasciata = self.corrente.borrow().percorso.clone();
-            if let Some(p) = lasciata
-                && let Err(err) = sidecar::salva(&p, &self.ricetta())
-            {
-                eprintln!("errore: ricetta non salvata: {err}");
-            }
+    /// Lo dice sotto il nome del file, anche dopo che una scrittura in attesa è finita.
+    fn non_apribile(&self, testo: &'static str) {
+        self.non_aperta.set(testo);
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_stato_salvataggio(testo.into());
         }
+    }
+
+    /// Mette la cartella nuova al posto di quella aperta: prima le modifiche della foto lasciata, poi la striscia, poi la foto.
+    fn sostituisci(self: &Rc<Self>, (e, a, motore): Nuova) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        self.lascia();
         // la foto che si stava aprendo e le miniature della cartella lasciata non servono più
         self.voluta.set(None);
         *self.in_arrivo.borrow_mut() = None;
@@ -664,7 +1020,7 @@ impl Sessione {
         *self.motore.borrow_mut() = Some(motore);
         *self.raccolta.borrow_mut() = mostra_cartella(&ui, &e);
         self.corrente.borrow_mut().indice = e.corrente;
-        self.installa(a, avviso);
+        self.installa(a);
     }
 }
 
@@ -685,9 +1041,9 @@ fn apri_nuova_cartella(
     for k in 0..n {
         let i = (elenco.corrente + k) % n;
         match apri_foto(elenco.foto[i].clone(), motore.clone(), puo_salvare) {
-            Ok((a, avviso)) => {
+            Ok(a) => {
                 elenco.corrente = i;
-                return Ok((elenco, a, avviso, motore));
+                return Ok((elenco, a, motore));
             }
             Err(e) => ultimo = e, // una foto rotta non chiude la cartella
         }
@@ -766,10 +1122,8 @@ fn carica_miniature(
                     if ferma.load(Ordering::Relaxed) {
                         return; // la striscia ora è di un'altra cartella
                     }
-                    let m = ui.get_striscia();
-                    if let (Some(buf), Some(mut f)) = (buf, m.row_data(i)) {
-                        f.miniatura = slint::Image::from_rgb8(buf);
-                        m.set_row_data(i, f);
+                    if let Some(buf) = buf {
+                        miniatura_arrivata(&ui, i, slint::Image::from_rgb8(buf));
                     }
                     fatte.fetch_add(1, Ordering::Relaxed);
                 })
@@ -779,6 +1133,21 @@ fn carica_miniature(
             }
         }
     });
+}
+
+/// La miniatura della foto `i` entra nella striscia; se è la foto in finestra è anche quella del livello di base.
+fn miniatura_arrivata(ui: &Finestra, i: usize, miniatura: slint::Image) {
+    let m = ui.get_striscia();
+    let Some(mut f) = m.row_data(i) else { return };
+    if f.selezionata {
+        let livelli = ui.get_livelli();
+        if let Some(mut base) = livelli.row_data(0) {
+            base.miniatura = miniatura.clone();
+            livelli.set_row_data(0, base);
+        }
+    }
+    f.miniatura = miniatura;
+    m.set_row_data(i, f);
 }
 
 /// Il lavoratore che porta ogni foto sviluppata nella finestra (sul thread della finestra).
@@ -808,6 +1177,7 @@ fn main() {
     let (mut percorso, mut cattura, mut valori, mut misura) =
         (None, None, Vec::new(), (1440.0, 900.0));
     let mut ritaglia_riga = None;
+    let (mut stato, mut avviso, mut conferma) = (None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -823,7 +1193,10 @@ fn main() {
             // per le catture: il cassetto dei Livelli aperto (conta solo sotto 1100 px)
             "--cassetto" => ui.set_cassetto_aperto(true),
             // per le catture: la riga sotto il nome del file
-            "--stato" => ui.set_stato_salvataggio(args.next().unwrap_or_default().into()),
+            "--stato" => stato = args.next(),
+            // per le catture: l'avviso fisso e la conferma di chiusura, che senza scrivere non compaiono
+            "--avviso" => avviso = args.next(),
+            "--conferma" => conferma = args.next(),
             "--imposta" => {
                 valori = args
                     .next()
@@ -855,6 +1228,11 @@ fn main() {
         }
     };
     let sessione = Sessione::nuova(&ui, aperta, elenco, motore, puo_salvare);
+    #[cfg(target_os = "macos")]
+    {
+        let s = sessione.clone();
+        mac::intercetta_esci(move || s.puo_chiudere());
+    }
     for v in valori.iter().filter(|v| !v.is_empty()) {
         let (nome, numero) = v.split_once('=').expect("--imposta vuole Nome=valore");
         imposta(
@@ -869,6 +1247,15 @@ fn main() {
     }
     if let Some(riga) = ritaglia_riga {
         ritaglia::da_riga(&ui, &sessione, &riga);
+    }
+    if let Some(testo) = stato {
+        ui.set_stato_salvataggio(testo.into());
+    }
+    if let Some(testo) = avviso {
+        ui.set_avviso(testo.into());
+    }
+    if let Some(testo) = conferma {
+        ui.set_conferma(testo.into());
     }
     let timer = slint::Timer::default();
     if let Some(file) = cattura {
@@ -900,7 +1287,12 @@ fn main() {
             },
         );
     }
-    ui.run().unwrap();
+    let esito = ui.run();
+    // il ciclo può finire anche senza una richiesta di chiusura
+    if !sessione.abbandona.get() {
+        sessione.salva_tutto();
+    }
+    esito.unwrap();
 }
 
 // Le prove cercano gli elementi per tipo e nome, e quelle informazioni (build.rs) ci sono solo in debug.
@@ -984,7 +1376,7 @@ mod prove {
         let elenco = cartella::apri(&d).unwrap();
         let motore = Sviluppo::motore().unwrap();
         let aperta = apri_foto(a.clone(), motore.clone(), false).unwrap();
-        assert!(aperta.1.is_none() && !aperta.0.salva);
+        assert!(!aperta.salva);
         let s = Sessione::nuova(&ui, Some(aperta), Some(elenco), Some(motore), false);
         ui.show().unwrap();
         assert_eq!(ui.get_nome_file(), "a.jpg");
@@ -1088,7 +1480,7 @@ mod prove {
         ui.invoke_apri_foto(0); // e si torna ad A
         attendi(&s);
         assert_eq!(ui.get_nome_file(), "a.jpg");
-        assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
+        assert_eq!(ui.get_stato_salvataggio(), "Salvataggio…");
     }
 
     /// Un livello di regolazione con una maschera di luminanza e una di colore (le forme più nuove).
@@ -1196,7 +1588,8 @@ mod prove {
         s.annulla();
         assert!(s.ritaglio.borrow().applicato.is_none());
         // e quello che si è annullato è anche nel file
-        s.scrivi(d.join("a.jpg"), false);
+        s.spedisci(&d.join("a.jpg"));
+        attendi_scritture(&s);
         assert_eq!(
             sidecar::apri(&d.join("a.jpg")).unwrap(),
             Esito::Letta(Ricetta::default())
@@ -1369,6 +1762,19 @@ mod prove {
         assert_eq!(valore(&s, "Esposizione"), 0.5);
     }
 
+    /// Aspetta che la fila abbia scritto (o rinunciato), raccogliendo gli esiti a mano.
+    fn attendi_scritture(s: &Sessione) {
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while s.sospese.borrow().values().any(|s| s.in_volo.is_some()) {
+            assert!(
+                std::time::Instant::now() < limite,
+                "la scrittura non finisce"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            s.scritture_arrivate();
+        }
+    }
+
     fn attendi_cartella(s: &Rc<Sessione>) {
         let limite = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while s.cartella_in_arrivo.borrow().is_some() {
@@ -1386,7 +1792,8 @@ mod prove {
         for f in file {
             std::fs::copy(demo, d.join(f)).unwrap();
         }
-        d
+        // il nome vero, quello che la sessione dà alle foto (su Mac `/var` è un collegamento)
+        cartella::vera(&d)
     }
 
     #[test]
@@ -1411,7 +1818,7 @@ mod prove {
         imposta(&ui, &s.modelli, "Esposizione", 0.5); // si muove un cursore e si cambia cartella prima dei due secondi
 
         s.apri_cartella(a.clone());
-        assert_eq!(ui.get_stato_salvataggio(), "Apro la cartella…");
+        assert_eq!(ui.get_stato_salvataggio(), "Apertura della cartella…");
         attendi_cartella(&s);
         assert!(
             vecchia.load(Ordering::Relaxed),
@@ -1430,7 +1837,8 @@ mod prove {
             "i cursori ripartono dalla foto nuova"
         );
         assert!(!s.salvataggio.running());
-        // la ricetta della foto lasciata è stata scritta subito, e non ha toccato la striscia nuova
+        // la ricetta della foto lasciata è andata in fila subito, e non ha toccato la striscia nuova
+        attendi_scritture(&s);
         let r = sidecar::apri(&da.join("a.jpg")).unwrap();
         assert!(matches!(r, Esito::Letta(r) if r.regolazioni.esposizione == 0.5));
         assert!(ui.get_striscia().iter().all(|f| !f.modificata));
@@ -1609,21 +2017,39 @@ mod prove {
         let ui = nuova();
         ui.set_stato_salvataggio("Modifiche non salvate".into());
         for larghezza in [
-            800.0, 900.0, 967.0, 968.0, 1000.0, 1099.0, 1100.0, 1255.0, 1256.0, 1440.0,
+            800.0, 900.0, 927.0, 928.0, 935.0, 936.0, 943.0, 944.0, 967.0, 968.0, 1000.0, 1099.0,
+            1100.0, 1215.0, 1216.0, 1231.0, 1232.0, 1255.0, 1256.0, 1395.0, 1396.0, 1440.0,
         ] {
             ui.window()
                 .set_size(slint::LogicalSize::new(larghezza, 760.0));
             let barra = cursore_gruppo(&ui, "Barra degli strumenti");
             let (bx, bl) = (barra.absolute_position().x, barra.size().width);
+            let mut visti = 0;
+            for nome in [
+                "Mostra i livelli",
+                "DSC_4127.NEF",
+                "Modifiche non salvate",
+                "Regola",
+                "Ritaglia",
+                "Ripara",
+                "Annulla",
+                "Ripeti",
+                "Mostra originale",
+                "Zoom 52%",
+                "Esporta…",
+            ] {
+                for e in ElementHandle::find_by_accessible_label(&ui, nome) {
+                    let (x, l) = (e.absolute_position().x, e.size().width);
+                    visti += 1;
+                    assert!(
+                        x >= bx + 8.0 && x + l <= bx + bl - 8.0 + 0.5,
+                        "a {larghezza} px «{nome}» esce dalla barra: {x}+{l} contro {bx}+{bl}"
+                    );
+                }
+            }
+            assert!(visti >= 8, "a {larghezza} px si vedono {visti} elementi");
             for nome in ["Modifiche non salvate", "Esporta…"] {
-                let e = ElementHandle::find_by_accessible_label(&ui, nome)
-                    .next()
-                    .unwrap_or_else(|| panic!("a {larghezza} px manca «{nome}»"));
-                let (x, l) = (e.absolute_position().x, e.size().width);
-                assert!(
-                    x >= bx && x + l <= bx + bl + 0.5,
-                    "a {larghezza} px «{nome}» esce dalla barra: {x}+{l} contro {bx}+{bl}"
-                );
+                cursore(&ui, nome);
             }
         }
     }
@@ -1926,5 +2352,1595 @@ mod prove {
                 );
             }
         }
+    }
+
+    // --- nessuna modifica si perde ---
+
+    /// La sessione su `d/a.jpg` che scrive davvero, in una finestra 1440 × 900.
+    fn con_salvataggio(d: &Path) -> (Finestra, Rc<Sessione>) {
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(d.join("a.jpg"), motore.clone(), true).unwrap();
+        let s = Sessione::nuova(
+            &ui,
+            Some(aperta),
+            cartella::apri(d).ok(),
+            Some(motore),
+            true,
+        );
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        ui.show().unwrap();
+        gira();
+        (ui, s)
+    }
+
+    fn gira() {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+    }
+
+    fn letta(foto: &Path) -> Ricetta {
+        match sidecar::apri(foto).unwrap() {
+            Esito::Letta(r) => r,
+            altro => panic!("{}: {altro:?}", foto.display()),
+        }
+    }
+
+    /// Fa fallire ogni scrittura accanto a `foto` (le prove girano anche come root: `chmod` non basta).
+    fn blocca(foto: &Path) {
+        std::fs::create_dir(sidecar::percorso(foto)).unwrap();
+    }
+
+    fn vai(ui: &Finestra, s: &Rc<Sessione>, i: i32) {
+        ui.invoke_apri_foto(i);
+        attendi(s);
+        gira();
+    }
+
+    fn premi(ui: &Finestra, tasto: slint::platform::Key) {
+        use slint::platform::WindowEvent;
+        let text: slint::SharedString = tasto.into();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        gira();
+    }
+
+    fn chiudi(ui: &Finestra) {
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        gira();
+    }
+
+    /// Il testo dell'avviso o della conferma, se c'è.
+    fn etichetta(ui: &Finestra, tipo: &str) -> Option<String> {
+        ElementHandle::find_by_element_type_name(ui, tipo)
+            .next()
+            .and_then(|e| e.accessible_label())
+            .map(String::from)
+            .filter(|t| !t.is_empty())
+    }
+
+    fn pulsante(ui: &Finestra, nome: &str) -> ElementHandle {
+        ElementHandle::find_by_element_type_name(ui, "Pulsante")
+            .find(|e| e.accessible_label().is_some_and(|l| l == nome))
+            .unwrap_or_else(|| panic!("manca il pulsante «{nome}»"))
+    }
+
+    /// Apre Ritaglia con il rapporto 1 : 1, senza «Fine».
+    fn ritaglio_aperto(ui: &Finestra, s: &Rc<Sessione>) {
+        ritaglia::da_riga(ui, s, "Rapporto=2");
+        gira();
+    }
+
+    #[test]
+    fn due_salvataggi_ravvicinati_vince_l_ultimo() {
+        let d = cartella_di_prova("fila", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        for k in 1..=60 {
+            imposta(&ui, &s.modelli, "Esposizione", k as f32 * 0.05);
+            s.spedisci(&d.join("a.jpg"));
+        }
+        attendi_scritture(&s);
+        assert_eq!(letta(&d.join("a.jpg")).regolazioni.esposizione, 3.0);
+    }
+
+    #[test]
+    fn una_foto_non_scritta_torna_con_i_suoi_cursori_e_il_suo_annulla() {
+        let d = cartella_di_prova("non-scritta", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        blocca(&d.join("a.jpg"));
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        vai(&ui, &s, 1);
+        vai(&ui, &s, 0);
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        s.annulla();
+        assert_eq!(valore(&s, "Esposizione"), 0.0);
+        s.ripeti();
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+    }
+
+    #[test]
+    fn il_ritaglio_aperto_si_applica_cambiando_foto() {
+        let d = cartella_di_prova("ritaglio-foto", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglio_aperto(&ui, &s);
+        vai(&ui, &s, 1);
+        attendi_scritture(&s);
+        assert!(letta(&d.join("a.jpg")).ritaglio.is_some());
+        assert_eq!(ui.get_strumento(), 0);
+    }
+
+    #[test]
+    fn il_ritaglio_aperto_si_applica_cambiando_cartella() {
+        let d = cartella_di_prova("ritaglio-da", &["a.jpg"]);
+        let altra = cartella_di_prova("ritaglio-a", &["x.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglio_aperto(&ui, &s);
+        s.apri_cartella(altra);
+        attendi_cartella(&s);
+        attendi_scritture(&s);
+        assert!(letta(&d.join("a.jpg")).ritaglio.is_some());
+    }
+
+    #[test]
+    fn il_ritaglio_aperto_si_applica_chiudendo() {
+        let d = cartella_di_prova("ritaglio-chiusura", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglio_aperto(&ui, &s);
+        chiudi(&ui);
+        assert!(letta(&d.join("a.jpg")).ritaglio.is_some());
+        assert!(!ui.window().is_visible());
+    }
+
+    #[test]
+    fn un_riquadro_non_toccato_non_e_un_passo_ne_un_file() {
+        let d = cartella_di_prova("ritaglio-intatto", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglia::da_riga(&ui, &s, "");
+        gira();
+        vai(&ui, &s, 1);
+        ritaglia::da_riga(&ui, &s, "");
+        gira();
+        chiudi(&ui);
+        for f in ["a.jpg", "b.jpg"] {
+            assert!(!sidecar::percorso(&d.join(f)).exists(), "{f}");
+        }
+    }
+
+    #[test]
+    fn esc_in_ritaglia_abbandona_il_riquadro() {
+        use slint::platform::Key;
+        let d = cartella_di_prova("ritaglio-esc", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglia::da_riga(&ui, &s, "Rapporto=5,Fine=1");
+        gira();
+        let prima = s.ricetta();
+        ritaglio_aperto(&ui, &s);
+        premi(&ui, Key::Escape);
+        assert_eq!(ui.get_strumento(), 0);
+        assert_eq!(s.ricetta(), prima);
+        assert_eq!(s.ritaglio.borrow().da_mostrare(), prima.ritaglio);
+        // nessun passo di cronologia: un solo annulla torna alla foto intera
+        s.annulla();
+        assert!(s.ritaglio.borrow().applicato.is_none());
+    }
+
+    #[test]
+    fn con_il_menu_dei_rapporti_aperto_esc_chiude_solo_il_menu() {
+        use slint::platform::Key;
+        let (ui, s) = con_ritaglio();
+        let menu = cursore(&ui, "Rapporto");
+        let (p, m) = (menu.absolute_position(), menu.size());
+        let centro = (p.x + m.width / 2.0, p.y + m.height / 2.0);
+        trascina_puntatore(&ui, centro, centro);
+        gira();
+        let voce = || ElementHandle::find_by_accessible_label(&ui, "16 : 9").next();
+        assert!(voce().is_some(), "il menu è aperto");
+        premi(&ui, Key::Escape);
+        assert!(voce().is_none(), "il menu è chiuso");
+        assert_eq!(ui.get_strumento(), 1);
+        assert!(s.ritaglio.borrow().aperto());
+        premi(&ui, Key::Escape);
+        assert_eq!(ui.get_strumento(), 0);
+    }
+
+    #[test]
+    fn chiudendo_entro_due_secondi_la_modifica_si_scrive() {
+        let d = cartella_di_prova("chiusura", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        chiudi(&ui);
+        assert_eq!(letta(&d.join("a.jpg")).regolazioni.esposizione, 0.5);
+        assert!(!ui.window().is_visible());
+    }
+
+    #[test]
+    fn chiudendo_con_modifiche_che_non_si_scrivono_si_avvisa() {
+        use slint::platform::Key;
+        let d = cartella_di_prova("avviso-chiusura", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        blocca(&d.join("a.jpg"));
+        blocca(&d.join("b.jpg"));
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        chiudi(&ui);
+        assert!(ui.window().is_visible());
+        let testo = etichetta(&ui, "Conferma").expect("la conferma");
+        assert!(
+            testo.starts_with("Modifiche non salvate. Le modifiche di una foto"),
+            "{testo}"
+        );
+        // è un foglio: né tasti né clic arrivano a ciò che sta sotto
+        premi(&ui, Key::Tab);
+        assert!(!ui.get_alterna());
+        con_tasti(&ui, true, false, "z");
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        for nome in ["Ritaglia", "Modifiche non salvate"] {
+            if let Some(e) = ElementHandle::find_by_accessible_label(&ui, nome).next() {
+                let (p, m) = (e.absolute_position(), e.size());
+                let centro = (p.x + m.width / 2.0, p.y + m.height / 2.0);
+                trascina_puntatore(&ui, centro, centro);
+            }
+        }
+        gira();
+        assert_eq!(ui.get_strumento(), 0);
+        premi(&ui, Key::Escape);
+        assert!(etichetta(&ui, "Conferma").is_none() && ui.window().is_visible());
+
+        // due foto, e «Annulla»
+        vai(&ui, &s, 1);
+        imposta(&ui, &s.modelli, "Ombre", 20.0);
+        chiudi(&ui);
+        let testo = etichetta(&ui, "Conferma").expect("la conferma");
+        assert!(testo.contains("di 2 foto"), "{testo}");
+        pulsante(&ui, "Annulla").invoke_accessible_default_action();
+        gira();
+        assert!(etichetta(&ui, "Conferma").is_none() && ui.window().is_visible());
+        chiudi(&ui);
+        pulsante(&ui, "Chiudi senza salvare").invoke_accessible_default_action();
+        gira();
+        assert!(!ui.window().is_visible());
+    }
+
+    #[test]
+    fn lo_stato_dice_il_vero_e_l_avviso_resta_finche_dura_la_causa() {
+        let d = cartella_di_prova("stato", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        let y_foto = |ui: &Finestra| cursore(ui, "Foto aperta").absolute_position().y;
+        let y0 = y_foto(&ui);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        assert_eq!(ui.get_stato_salvataggio(), "Salvataggio…");
+        assert!(etichetta(&ui, "Avviso").is_none());
+        let aspetta = |stato: &str| {
+            i_slint_backend_testing::mock_elapsed_time(ATTESA_SALVATAGGIO);
+            let limite = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while ui.get_stato_salvataggio() != stato {
+                assert!(std::time::Instant::now() < limite, "manca «{stato}»");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                gira();
+            }
+        };
+        aspetta("Modifiche salvate");
+        assert!(ui.get_striscia().row_data(0).unwrap().modificata);
+
+        std::fs::remove_file(sidecar::percorso(&d.join("a.jpg"))).unwrap();
+        blocca(&d.join("a.jpg"));
+        imposta(&ui, &s.modelli, "Esposizione", 1.0);
+        aspetta("Modifiche non salvate");
+        let testo = etichetta(&ui, "Avviso").expect("l'avviso fisso");
+        assert!(testo.starts_with("Modifiche non salvate."), "{testo}");
+        for (l, a) in [(1440.0, 900.0), (800.0, 700.0)] {
+            ui.window().set_size(slint::LogicalSize::new(l, a));
+            gira();
+            let avviso = ElementHandle::find_by_element_type_name(&ui, "Avviso")
+                .next()
+                .unwrap();
+            let sotto = avviso.absolute_position().y + avviso.size().height;
+            assert!(y_foto(&ui) >= sotto, "a {l} px l'avviso copre la foto");
+            assert!(
+                avviso.absolute_position().x + avviso.size().width <= l,
+                "a {l} px l'avviso esce"
+            );
+            // con lo strumento Ritaglia anche la barra di contesto scende sotto l'avviso
+            ui.set_strumento(1);
+            gira();
+            let barra = cursore_gruppo(&ui, "Opzioni del ritaglio");
+            assert!(barra.absolute_position().y >= sotto, "a {l} px");
+            ui.set_strumento(0);
+            gira();
+        }
+        // resta mentre si riprova, e sparisce quando la scrittura riesce
+        imposta(&ui, &s.modelli, "Esposizione", 1.5);
+        assert_eq!(ui.get_stato_salvataggio(), "Salvataggio…");
+        assert!(etichetta(&ui, "Avviso").is_some());
+        // sull'altra foto non c'è
+        vai(&ui, &s, 1);
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+        assert!(etichetta(&ui, "Avviso").is_none());
+        // tornando su A, con la cartella di nuovo scrivibile, si riprova da sola
+        std::fs::remove_dir(sidecar::percorso(&d.join("a.jpg"))).unwrap();
+        vai(&ui, &s, 0);
+        aspetta("Modifiche salvate");
+        assert_eq!(letta(&d.join("a.jpg")).regolazioni.esposizione, 1.5);
+        assert!(etichetta(&ui, "Avviso").is_none());
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        gira();
+        assert_eq!(y_foto(&ui), y0);
+    }
+
+    #[test]
+    fn una_ricetta_piu_nuova_resta_in_memoria_e_il_file_non_si_tocca() {
+        let d = cartella_di_prova("piu-nuova", &["a.jpg", "b.jpg"]);
+        let a = d.join("a.jpg");
+        sidecar::salva(&a, &Ricetta::default()).unwrap();
+        let file = sidecar::percorso(&a);
+        let testo = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("Versione>2<", "Versione>9<")
+            .replace("Versione=\"2\"", "Versione=\"9\"");
+        std::fs::write(&file, &testo).unwrap();
+        let (ui, s) = con_salvataggio(&d);
+        let avviso = etichetta(&ui, "Avviso").expect("l'avviso");
+        assert!(avviso.contains("versione più nuova"), "{avviso}");
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
+        vai(&ui, &s, 1);
+        vai(&ui, &s, 0);
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        chiudi(&ui);
+        let conferma = etichetta(&ui, "Conferma").expect("la conferma");
+        assert!(conferma.contains("versione più nuova"), "{conferma}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), testo);
+    }
+
+    /// Un file accanto che non si lascia leggere finché nessuno ci scrive: la scrittura resta appesa.
+    #[cfg(unix)]
+    #[test]
+    fn un_disco_lento_non_blocca_la_chiusura() {
+        let d = cartella_di_prova("disco-lento", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        s.attesa_chiusura.set(std::time::Duration::from_millis(300));
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(sidecar::percorso(&d.join("a.jpg")))
+            .status()
+            .unwrap();
+        assert!(fifo.success());
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        chiudi(&ui);
+        assert!(ui.window().is_visible());
+        let testo = etichetta(&ui, "Conferma").expect("la conferma");
+        assert!(testo.contains("non è ancora finito"), "{testo}");
+        assert_eq!(ui.get_stato_salvataggio(), "Salvataggio…");
+    }
+
+    #[test]
+    fn un_file_illeggibile_conservato_in_copia_si_dice_nell_avviso() {
+        let d = cartella_di_prova("conservato", &["a.jpg", "b.jpg"]);
+        std::fs::write(sidecar::percorso(&d.join("a.jpg")), "<x:xmpmeta").unwrap();
+        let (ui, s) = con_salvataggio(&d);
+        let avviso = etichetta(&ui, "Avviso").expect("l'avviso");
+        assert!(avviso.contains("conservato in copia"), "{avviso}");
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+        vai(&ui, &s, 1);
+        assert!(etichetta(&ui, "Avviso").is_none());
+    }
+
+    /// Aperta senza poter leggere il file, la modifica parte dai valori di partenza: se poi il file torna
+    /// leggibile, scriverla butterebbe la ricetta che c'era.
+    #[test]
+    fn una_modifica_fatta_senza_leggere_il_file_non_lo_riscrive_mai() {
+        let d = cartella_di_prova("mai-letto", &["a.jpg", "b.jpg"]);
+        let a = d.join("a.jpg");
+        blocca(&a);
+        let (ui, s) = con_salvataggio(&d);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        vai(&ui, &s, 1);
+        std::fs::remove_dir(sidecar::percorso(&a)).unwrap();
+        let mut c_era = Ricetta::default();
+        c_era.regolazioni.ombre = 40.0;
+        sidecar::salva(&a, &c_era).unwrap();
+        vai(&ui, &s, 0);
+        imposta(&ui, &s.modelli, "Esposizione", 1.0);
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
+        chiudi(&ui);
+        assert!(etichetta(&ui, "Conferma").is_some());
+        assert_eq!(letta(&a), c_era);
+    }
+
+    #[test]
+    fn le_catture_non_scrivono_e_non_avvisano() {
+        let d = cartella_di_prova("cattura", &["a.jpg"]);
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(d.join("a.jpg"), motore.clone(), false).unwrap();
+        let s = Sessione::nuova(&ui, Some(aperta), None, Some(motore), false);
+        ui.show().unwrap();
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        chiudi(&ui);
+        assert!(!ui.window().is_visible());
+        assert!(!sidecar::percorso(&d.join("a.jpg")).exists());
+    }
+
+    #[test]
+    fn le_catture_leggono_senza_toccare_il_file_accanto() {
+        let d = cartella_di_prova("cattura-rotta", &["a.jpg", "b.jpg"]);
+        let (a, b) = (d.join("a.jpg"), d.join("b.jpg"));
+        std::fs::write(sidecar::percorso(&a), "<x:xmpmeta").unwrap();
+        sidecar::salva(&b, &una_ricetta(40.0)).unwrap();
+        let t = std::fs::read_to_string(sidecar::percorso(&b))
+            .unwrap()
+            .replace("Versione>2<", "Versione>9<")
+            .replace("Versione=\"2\"", "Versione=\"9\"");
+        std::fs::write(sidecar::percorso(&b), &t).unwrap();
+        init_no_event_loop();
+        let motore = Sviluppo::motore().unwrap();
+        for (foto, ombre) in [(&a, 0.0), (&b, 40.0)] {
+            let ui = Finestra::new().unwrap();
+            let aperta = apri_foto(foto.clone(), motore.clone(), false).unwrap();
+            let s = Sessione::nuova(&ui, Some(aperta), None, Some(motore.clone()), false);
+            ui.show().unwrap();
+            gira();
+            assert_eq!(valore(&s, "Ombre"), ombre);
+            assert_eq!(avviso(&ui), "");
+        }
+        assert_eq!(std::fs::read(sidecar::percorso(&a)).unwrap(), b"<x:xmpmeta");
+        assert_eq!(std::fs::read_to_string(sidecar::percorso(&b)).unwrap(), t);
+    }
+
+    // --- dopo la prima revisione ---
+
+    fn copie(d: &Path, parola: &str) -> Vec<PathBuf> {
+        let mut c: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .flatten()
+            .map(|v| v.path())
+            .filter(|p| p.to_string_lossy().contains(&format!(".xmp.{parola}-")))
+            .collect();
+        c.sort();
+        c
+    }
+
+    fn avviso(ui: &Finestra) -> String {
+        etichetta(ui, "Avviso").unwrap_or_default()
+    }
+
+    /// Manda in fila senza aspettare i due secondi, e aspetta l'esito.
+    fn scrivi_subito(s: &Rc<Sessione>, foto: &Path) {
+        s.salvataggio.stop();
+        s.spedisci(foto);
+        attendi_scritture(s);
+        gira();
+    }
+
+    fn una_ricetta(ombre: f32) -> Ricetta {
+        let mut r = Ricetta::default();
+        r.regolazioni.ombre = ombre;
+        r
+    }
+
+    #[test]
+    fn la_stessa_cartella_con_un_altro_nome_e_la_stessa_foto() {
+        let d = cartella_di_prova("due-nomi", &["a.jpg"]);
+        std::fs::create_dir(d.join("sotto")).unwrap();
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let elenco = cartella::apri(&d.join("sotto/..")).unwrap();
+        let aperta = apri_foto(elenco.foto[0].clone(), motore.clone(), true).unwrap();
+        let s = Sessione::nuova(&ui, Some(aperta), Some(elenco), Some(motore), true);
+        ui.show().unwrap();
+        gira();
+        ritaglio_aperto(&ui, &s);
+        s.apri_cartella(d.clone()); // come dal dialogo: senza `..`
+        attendi_cartella(&s);
+        attendi_scritture(&s);
+        assert!(s.ritaglio.borrow().applicato.is_some(), "in finestra");
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        chiudi(&ui);
+        assert!(letta(&d.join("a.jpg")).ritaglio.is_some(), "su disco");
+    }
+
+    #[test]
+    fn un_file_cambiato_da_fuori_si_conserva_in_copia_prima_di_riscriverlo() {
+        let d = cartella_di_prova("cambiato", &["a.jpg", "b.jpg"]);
+        let a = d.join("a.jpg");
+        let file = sidecar::percorso(&a);
+        let (ui, s) = con_salvataggio(&d);
+        blocca(&a);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        vai(&ui, &s, 1);
+        attendi_scritture(&s);
+        // al posto del blocco arriva la ricetta di un altro computer
+        std::fs::remove_dir(&file).unwrap();
+        sidecar::salva(&a, &una_ricetta(40.0)).unwrap();
+        let trovato = std::fs::read(&file).unwrap();
+        vai(&ui, &s, 0); // si riprova
+        attendi_scritture(&s);
+        gira();
+        assert_eq!(letta(&a).regolazioni.esposizione, 0.5);
+        let c = copie(&d, "precedente");
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(std::fs::read(&c[0]).unwrap(), trovato);
+        assert!(
+            avviso(&ui).contains("conservato in copia"),
+            "{}",
+            avviso(&ui)
+        );
+
+        // cambiato mentre la foto è aperta, rispetto all'ultima scritta da noi
+        sidecar::salva(&a, &una_ricetta(10.0)).unwrap();
+        imposta(&ui, &s.modelli, "Esposizione", 1.0);
+        scrivi_subito(&s, &a);
+        assert_eq!(copie(&d, "precedente").len(), 2);
+
+        // un altro programma tocca il file senza cambiare la nostra ricetta: niente copie
+        let t = std::fs::read_to_string(&file).unwrap();
+        let toccato = t.replacen(
+            "rdf:about=\"\"",
+            "rdf:about=\"\" xmlns:darktable=\"http://darktable.sf.net/\" darktable:history_end=\"3\"",
+            1,
+        );
+        assert_ne!(t, toccato);
+        std::fs::write(&file, toccato).unwrap();
+        imposta(&ui, &s.modelli, "Esposizione", 1.5);
+        scrivi_subito(&s, &a);
+        assert_eq!(copie(&d, "precedente").len(), 2);
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("history_end")
+        );
+    }
+
+    #[test]
+    fn un_apertura_superata_non_perde_l_avviso_del_file_conservato() {
+        let d = cartella_di_prova("superata", &["a.jpg", "b.jpg", "c.jpg"]);
+        std::fs::write(sidecar::percorso(&d.join("b.jpg")), "<x:xmpmeta").unwrap();
+        let (ui, s) = con_salvataggio(&d);
+        ui.invoke_apri_foto(1);
+        ui.invoke_apri_foto(2);
+        attendi(&s);
+        gira();
+        assert_eq!(ui.get_nome_file(), "c.jpg");
+        assert_eq!(avviso(&ui), "");
+        vai(&ui, &s, 1);
+        assert!(
+            avviso(&ui).contains("conservato in copia"),
+            "{}",
+            avviso(&ui)
+        );
+    }
+
+    #[test]
+    fn una_cartella_superata_non_perde_l_avviso_del_file_conservato() {
+        let d = cartella_di_prova("superata-da", &["a.jpg"]);
+        let x = cartella_di_prova("superata-x", &["b.jpg"]);
+        let y = cartella_di_prova("superata-y", &["c.jpg"]);
+        let rotto = sidecar::percorso(&x.join("b.jpg"));
+        std::fs::write(&rotto, "<x:xmpmeta").unwrap();
+        let (ui, s) = con_salvataggio(&d);
+        s.apri_cartella(x.clone());
+        s.apri_cartella(y);
+        attendi_cartella(&s);
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while rotto.exists() {
+            assert!(std::time::Instant::now() < limite);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        gira();
+        assert_eq!(avviso(&ui), "");
+        s.apri_cartella(x);
+        attendi_cartella(&s);
+        gira();
+        assert!(
+            avviso(&ui).contains("conservato in copia"),
+            "{}",
+            avviso(&ui)
+        );
+    }
+
+    #[test]
+    fn un_file_rotto_da_fuori_si_riscrive_da_quello_che_c_e_in_memoria() {
+        let d = cartella_di_prova("rotto-fuori", &["a.jpg", "b.jpg"]);
+        let a = d.join("a.jpg");
+        let (ui, s) = con_salvataggio(&d);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        vai(&ui, &s, 1);
+        attendi_scritture(&s);
+        std::fs::write(sidecar::percorso(&a), "<x:xmpmeta").unwrap();
+        vai(&ui, &s, 0);
+        attendi_scritture(&s);
+        gira();
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        assert_eq!(letta(&a).regolazioni.esposizione, 0.5);
+        assert!(avviso(&ui).contains("in memoria"), "{}", avviso(&ui));
+        assert_eq!(copie(&d, "illeggibile").len(), 1);
+        s.annulla();
+        assert_eq!(valore(&s, "Esposizione"), 0.0);
+    }
+
+    #[test]
+    fn tornati_alla_ricetta_di_apertura_non_c_e_niente_in_sospeso() {
+        // file di una versione più nuova: non si scrive, e annullando non resta niente da perdere
+        let d = cartella_di_prova("torna-nuova", &["a.jpg"]);
+        let file = sidecar::percorso(&d.join("a.jpg"));
+        sidecar::salva(&d.join("a.jpg"), &Ricetta::default()).unwrap();
+        let t = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("Versione>2<", "Versione>9<")
+            .replace("Versione=\"2\"", "Versione=\"9\"");
+        std::fs::write(&file, &t).unwrap();
+        let (ui, s) = con_salvataggio(&d);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        s.annulla();
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+        s.ripeti();
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
+        imposta(&ui, &s.modelli, "Esposizione", 0.0);
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+        chiudi(&ui);
+        assert!(!ui.window().is_visible());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), t);
+    }
+
+    /// Una scrittura fallita, poi annullata: il file contiene già quella ricetta.
+    #[test]
+    fn annullata_una_scrittura_fallita_non_c_e_niente_in_sospeso() {
+        let d = cartella_di_prova("torna-fallita", &["a.jpg"]);
+        let a = d.join("a.jpg");
+        let (ui, s) = con_salvataggio(&d);
+        blocca(&a);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        scrivi_subito(&s, &a);
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
+        s.annulla();
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+        assert!(!s.salvataggio.running());
+        chiudi(&ui);
+        assert!(!ui.window().is_visible());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn la_conferma_si_toglie_se_intanto_tutto_e_scritto() {
+        let d = cartella_di_prova("disco-sveglio", &["a.jpg"]);
+        let a = d.join("a.jpg");
+        let (ui, s) = con_salvataggio(&d);
+        s.attesa_chiusura.set(std::time::Duration::from_millis(300));
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(sidecar::percorso(&a))
+            .status()
+            .unwrap();
+        assert!(fifo.success());
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        chiudi(&ui);
+        assert!(etichetta(&ui, "Conferma").is_some());
+        // il disco si sveglia
+        std::fs::write(
+            sidecar::percorso(&a),
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>",
+        )
+        .unwrap();
+        attendi_scritture(&s);
+        gira();
+        assert!(etichetta(&ui, "Conferma").is_none());
+        assert!(
+            !ui.window().is_visible(),
+            "si chiude, com'era stato chiesto"
+        );
+        assert_eq!(letta(&a).regolazioni.esposizione, 0.5);
+    }
+
+    /// Un clic in mezzo al riquadro, il gesto che gli dà il fuoco.
+    fn clic(ui: &Finestra, nome: &str) {
+        let e = cursore(ui, nome);
+        let (p, m) = (e.absolute_position(), e.size());
+        let centro = (p.x + m.width / 2.0, p.y + m.height / 2.0);
+        trascina_puntatore(ui, centro, centro);
+        gira();
+    }
+
+    #[test]
+    fn dopo_un_clic_sul_riquadro_la_tastiera_risponde_ancora() {
+        use slint::platform::Key;
+        let d = cartella_di_prova("fuoco", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        blocca(&d.join("a.jpg"));
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        ritaglio_aperto(&ui, &s);
+        clic(&ui, "Riquadro di ritaglio");
+        premi(&ui, Key::Escape);
+        assert_eq!(ui.get_strumento(), 0);
+        con_tasti(&ui, true, false, "z");
+        assert_eq!(valore(&s, "Esposizione"), 0.0, "Ctrl+Z dopo Esc");
+        s.ripeti();
+        ritaglio_aperto(&ui, &s);
+        clic(&ui, "Riquadro di ritaglio");
+        chiudi(&ui);
+        assert!(etichetta(&ui, "Conferma").is_some());
+        premi(&ui, Key::Escape);
+        assert!(etichetta(&ui, "Conferma").is_none(), "Esc sul foglio");
+    }
+
+    #[test]
+    fn la_conferma_si_usa_tutta_da_tastiera() {
+        use slint::platform::Key;
+        let d = cartella_di_prova("tastiera", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        blocca(&d.join("a.jpg"));
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        let aperta = |ui: &Finestra| etichetta(ui, "Conferma").is_some();
+        let spazio = |ui: &Finestra| {
+            con_tasti(ui, false, false, " ");
+            gira();
+        };
+        // all'apertura è scelto «Annulla»
+        chiudi(&ui);
+        spazio(&ui);
+        assert!(!aperta(&ui) && ui.window().is_visible());
+        // Tab due volte: di nuovo «Annulla»
+        chiudi(&ui);
+        premi(&ui, Key::Tab);
+        premi(&ui, Key::Tab);
+        premi(&ui, Key::Return);
+        assert!(!aperta(&ui) && ui.window().is_visible());
+        // riaperta riparte da «Annulla», anche se prima la scelta era l'altra
+        chiudi(&ui);
+        premi(&ui, Key::Tab);
+        premi(&ui, Key::Escape);
+        chiudi(&ui);
+        spazio(&ui);
+        assert!(!aperta(&ui) && ui.window().is_visible());
+        chiudi(&ui);
+        premi(&ui, Key::LeftArrow);
+        spazio(&ui);
+        assert!(!ui.window().is_visible(), "«Chiudi senza salvare»");
+    }
+
+    #[test]
+    fn chiudendo_con_il_menu_aperto_il_menu_si_chiude() {
+        use slint::platform::Key;
+        let d = cartella_di_prova("menu", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        blocca(&d.join("a.jpg"));
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        ritaglio_aperto(&ui, &s);
+        clic(&ui, "Rapporto");
+        let voce = || ElementHandle::find_by_accessible_label(&ui, "16 : 9").next();
+        assert!(voce().is_some(), "il menu è aperto");
+        chiudi(&ui);
+        gira();
+        assert!(voce().is_none(), "il menu è chiuso");
+        premi(&ui, Key::Escape);
+        assert!(etichetta(&ui, "Conferma").is_none(), "basta un Esc");
+    }
+
+    #[test]
+    fn sotto_il_foglio_la_foto_non_cambia() {
+        use slint::LogicalPosition;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let d = cartella_di_prova("sotto", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        blocca(&d.join("a.jpg"));
+        // un trascinamento già in corso quando arriva la richiesta di chiusura
+        let e = cursore(&ui, "Esposizione");
+        let (p, m) = (e.absolute_position(), e.size());
+        let a = |x: f32| LogicalPosition::new(p.x + m.width * x, p.y + 28.0);
+        let w = ui.window();
+        w.dispatch_event(WindowEvent::PointerMoved { position: a(0.6) });
+        w.dispatch_event(WindowEvent::PointerPressed {
+            position: a(0.6),
+            button: PointerEventButton::Left,
+        });
+        gira();
+        let premuto = valore(&s, "Esposizione");
+        assert!(premuto > 0.0);
+        chiudi(&ui);
+        w.dispatch_event(WindowEvent::PointerMoved { position: a(0.95) });
+        w.dispatch_event(WindowEvent::PointerReleased {
+            position: a(0.95),
+            button: PointerEventButton::Left,
+        });
+        gira();
+        assert_eq!(valore(&s, "Esposizione"), premuto, "trascinamento");
+        // le azioni di accessibilità e le altre vie
+        cursore(&ui, "Esposizione").invoke_accessible_increment_action();
+        assert_eq!(valore(&s, "Esposizione"), premuto, "lettore di schermo");
+        s.annulla();
+        assert_eq!(valore(&s, "Esposizione"), premuto, "annulla");
+        ui.invoke_apri_foto(1);
+        assert!(s.in_arrivo.borrow().is_none(), "apri foto");
+        s.apri_cartella(d.clone());
+        assert!(s.cartella_in_arrivo.borrow().is_none(), "apri cartella");
+    }
+
+    #[test]
+    fn foto_non_apribile_non_la_copre_la_scrittura_che_finisce() {
+        let d = cartella_di_prova("rotta", &["a.jpg"]);
+        std::fs::write(d.join("b.jpg"), b"x").unwrap();
+        let (ui, s) = con_salvataggio(&d);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        vai(&ui, &s, 1);
+        assert_eq!(ui.get_stato_salvataggio(), "Foto non apribile");
+        scrivi_subito(&s, &d.join("a.jpg"));
+        assert_eq!(ui.get_stato_salvataggio(), "Foto non apribile");
+        // alla modifica successiva lo stato torna a parlare del salvataggio
+        imposta(&ui, &s.modelli, "Esposizione", 1.0);
+        scrivi_subito(&s, &d.join("a.jpg"));
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+    }
+
+    /// `n` copie di una foto piccola d'esempio, «00.jpg», «01.jpg»…: la prima che si apre è `apri`.
+    fn tante_foto(nome: &str, n: usize, apri: usize) -> (Finestra, Rc<Sessione>) {
+        let d = std::env::temp_dir().join(format!("dodgeburn-app-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..n {
+            std::fs::copy(dati::demo("s177.jpg"), d.join(format!("{i:02}.jpg"))).unwrap();
+        }
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let elenco = cartella::apri(&d.join(format!("{apri:02}.jpg"))).unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta =
+            apri_foto(elenco.foto[elenco.corrente].clone(), motore.clone(), false).unwrap();
+        let s = Sessione::nuova(&ui, Some(aperta), Some(elenco), Some(motore), false);
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        ui.show().unwrap();
+        gira();
+        (ui, s)
+    }
+
+    /// Dove sta la casella della foto `i`: (sinistra, destra, centro in altezza). Le caselle fuori dalla striscia
+    /// non si trovano.
+    fn casella(ui: &Finestra, i: usize) -> (f32, f32, f32) {
+        // il nome del file sta anche nella barra: la casella è quella larga quanto una miniatura
+        let e = ElementHandle::find_by_accessible_label(ui, &format!("{i:02}.jpg"))
+            .find(|e| e.size().width == 90.0)
+            .unwrap_or_else(|| panic!("la casella {i} non è in vista"));
+        let (p, d) = (e.absolute_position(), e.size());
+        (p.x, p.x + d.width, p.y + d.height / 2.0)
+    }
+
+    fn estremi_striscia(ui: &Finestra) -> (f32, f32) {
+        let e = cursore(ui, "Foto della cartella");
+        (
+            e.absolute_position().x,
+            e.absolute_position().x + e.size().width,
+        )
+    }
+
+    /// Le sfumature presenti ai bordi della striscia: (a sinistra, a destra).
+    fn sfumature(ui: &Finestra) -> (bool, bool) {
+        let c = |id: &str| ElementHandle::find_by_element_id(ui, id).next().is_some();
+        (
+            c("Finestra::sfumatura-sinistra"),
+            c("Finestra::sfumatura-destra"),
+        )
+    }
+
+    fn rotella(ui: &Finestra, dove: (f32, f32), dx: f32, dy: f32) {
+        use slint::platform::WindowEvent;
+        let position = slint::LogicalPosition::new(dove.0, dove.1);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: dx,
+            delta_y: dy,
+        });
+        // lo scorrimento della rotella è una breve animazione
+        for _ in 0..20 {
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// Preme in `da`, aspetta `ms` e rilascia lì.
+    fn clic_lungo(ui: &Finestra, da: (f32, f32), ms: u64) {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let position = slint::LogicalPosition::new(da.0, da.1);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(ms));
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(1));
+    }
+
+    #[test]
+    fn la_striscia_tiene_in_vista_la_foto_scelta() {
+        let (ui, s) = tante_foto("vista", 16, 13);
+        let intera = |i: usize| {
+            let (sx, dx) = estremi_striscia(&ui);
+            let (a, b, _) = casella(&ui, i);
+            // con l'anello di selezione, 2 px per lato
+            assert!(
+                a - 2.0 >= sx && b + 2.0 <= dx,
+                "la foto {i} ({a}..{b}) non sta intera nella striscia ({sx}..{dx})"
+            );
+        };
+        intera(13);
+        assert_eq!(sfumature(&ui), (true, true));
+        vai(&ui, &s, 0);
+        intera(0);
+        assert_eq!(sfumature(&ui), (false, true), "all'inizio");
+        vai(&ui, &s, 15);
+        intera(15);
+        assert_eq!(sfumature(&ui), (true, false), "in fondo");
+        // stringendo la finestra la scelta resta in vista
+        ui.window().set_size(slint::LogicalSize::new(800.0, 700.0));
+        gira();
+        intera(15);
+        vai(&ui, &s, 8);
+        intera(8);
+        // un'altra cartella, con poche foto: si riparte dall'inizio, senza sfumature
+        let altra = cartella_di_prova("vista-poche", &["x.jpg", "y.jpg"]);
+        s.apri_cartella(altra);
+        attendi_cartella(&s);
+        gira();
+        assert_eq!(sfumature(&ui), (false, false));
+        let (sx, _) = estremi_striscia(&ui);
+        let x = cursore(&ui, "y.jpg").absolute_position().x;
+        assert!(x > sx, "la seconda casella è in vista: {x}");
+    }
+
+    #[test]
+    fn la_striscia_scorre_con_rotella_trackpad_e_trascinamento() {
+        let (ui, s) = tante_foto("scorre", 16, 0);
+        let (sx, dx) = estremi_striscia(&ui);
+        let y = casella(&ui, 0).2;
+        let mezzo = ((sx + dx) / 2.0, y);
+        let prima = casella(&ui, 0).0;
+        let x0 = casella(&ui, 5).0;
+
+        rotella(&ui, mezzo, 0.0, -300.0);
+        let x1 = casella(&ui, 5).0;
+        assert!(
+            (x0 - x1 - 300.0).abs() < 1.0,
+            "rotella verticale: {x0} {x1}"
+        );
+        rotella(&ui, mezzo, -100.0, 0.0);
+        let x2 = casella(&ui, 5).0;
+        assert!(x2 < x1 - 50.0, "scorrimento orizzontale: {x1} {x2}");
+        // non si va oltre i due capi
+        rotella(&ui, mezzo, 0.0, -10000.0);
+        let (_, fine, _) = casella(&ui, 15);
+        assert!(
+            (dx - fine - 12.0).abs() < 1.0,
+            "in fondo: {fine} contro {dx}"
+        );
+        rotella(&ui, mezzo, 0.0, 10000.0);
+        assert!((casella(&ui, 0).0 - prima).abs() < 1.0, "in cima");
+
+        // il trascinamento scorre e non apre la foto da cui si è partiti
+        let (a, _, _) = casella(&ui, 5);
+        trascina_puntatore(&ui, (a + 45.0, y), (a + 45.0 - 200.0, y));
+        for _ in 0..30 {
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        }
+        assert!(casella(&ui, 5).0 < a - 100.0, "trascinamento");
+        assert!(s.in_arrivo.borrow().is_none(), "nessuna foto aperta");
+        assert_eq!(ui.get_nome_file(), "00.jpg");
+    }
+
+    #[test]
+    fn un_clic_breve_su_una_miniatura_apre_la_foto() {
+        let (ui, s) = tante_foto("breve", 12, 0);
+        for (i, ms) in [(1, 0), (2, 50), (3, 90), (4, 150)] {
+            let (a, _, y) = casella(&ui, i);
+            clic_lungo(&ui, (a + 45.0, y), ms);
+            attendi(&s);
+            gira();
+            assert_eq!(ui.get_nome_file(), format!("{i:02}.jpg"), "clic di {ms} ms");
+        }
+    }
+
+    #[test]
+    fn pagsu_e_paggiu_aprono_la_foto_precedente_e_successiva() {
+        use slint::platform::Key;
+        let (ui, s) = tante_foto("pagine", 4, 0);
+        let premi_e_attendi = |tasto| {
+            premi(&ui, tasto);
+            attendi(&s);
+            gira();
+            ui.get_nome_file().to_string()
+        };
+        assert_eq!(premi_e_attendi(Key::PageDown), "01.jpg");
+        assert_eq!(premi_e_attendi(Key::PageUp), "00.jpg");
+        assert_eq!(premi_e_attendi(Key::PageUp), "00.jpg", "al primo capo");
+        // due volte di fila: si parte da quella che si sta aprendo
+        premi(&ui, Key::PageDown);
+        premi(&ui, Key::PageDown);
+        attendi(&s);
+        assert_eq!(ui.get_nome_file(), "02.jpg");
+        premi(&ui, Key::PageDown);
+        premi(&ui, Key::PageDown);
+        premi(&ui, Key::PageDown);
+        attendi(&s);
+        assert_eq!(ui.get_nome_file(), "03.jpg", "all'ultimo capo");
+        // con un cursore a fuoco: il clic sulla sua traccia glielo dà
+        let e = cursore(&ui, "Esposizione");
+        let p = e.absolute_position();
+        clic_lungo(&ui, (p.x + e.size().width / 2.0, p.y + 28.0), 150);
+        assert_eq!(premi_e_attendi(Key::PageUp), "02.jpg", "cursore a fuoco");
+        // con il riquadro di Ritaglia a fuoco
+        ui.set_strumento(1);
+        s.strumento_scelto(1);
+        gira();
+        let (x, y, w, h) = riquadro(&ui);
+        clic_lungo(&ui, (x + w / 2.0, y + h / 2.0), 10);
+        assert_eq!(premi_e_attendi(Key::PageUp), "01.jpg", "riquadro a fuoco");
+        assert_eq!(premi_e_attendi(Key::PageUp), "00.jpg", "e di nuovo");
+    }
+
+    #[test]
+    fn con_una_foto_vera_resta_solo_il_livello_di_base() {
+        let (ui, s) = tante_foto("base", 3, 0);
+        let livelli = || {
+            ui.get_livelli()
+                .iter()
+                .map(|l| {
+                    (
+                        l.nome.to_string(),
+                        l.sotto.to_string(),
+                        l.tipo,
+                        l.selezionato,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let base = |file: &str| vec![("Sviluppo".to_string(), file.to_string(), 2, true)];
+        assert_eq!(livelli(), base("00.jpg"));
+        vai(&ui, &s, 1);
+        assert_eq!(livelli(), base("01.jpg"));
+        // la miniatura arriva dopo: è quella della foto in finestra, non di un'altra
+        let lato = || ui.get_livelli().row_data(0).unwrap().miniatura.size().width;
+        let prova =
+            |l| slint::Image::from_rgb8(slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(l, l));
+        miniatura_arrivata(&ui, 2, prova(3));
+        assert_eq!(lato(), 0);
+        miniatura_arrivata(&ui, 1, prova(5));
+        assert_eq!(lato(), 5);
+        // e tornando su una foto con la miniatura già fatta c'è subito
+        vai(&ui, &s, 2);
+        assert_eq!(lato(), 3);
+    }
+
+    #[test]
+    fn i_comandi_senza_funzione_sono_spenti() {
+        let ui = nuova();
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        gira();
+        for nome in [
+            "Aggiungi livello",
+            "Ripara",
+            "Mostra originale",
+            "Esporta…",
+            "Ripristina le regolazioni di questo livello",
+            "Contagocce sul grigio",
+            "Predefinito del bianco",
+            "Metodo di fusione",
+            "Zoom 52%",
+            "Comprimi Bilanciamento del bianco",
+            "Comprimi Luce",
+            "Comprimi Colore",
+        ] {
+            assert_eq!(
+                cursore(&ui, nome).accessible_enabled(),
+                Some(false),
+                "{nome}"
+            );
+        }
+        for nome in ["Apri una cartella…", "Regola", "Ritaglia", "Annulla"] {
+            assert_ne!(
+                cursore(&ui, nome).accessible_enabled(),
+                Some(false),
+                "{nome}"
+            );
+        }
+        let ripara = cursore(&ui, "Ripara");
+        let (p, d) = (ripara.absolute_position(), ripara.size());
+        clic_lungo(&ui, (p.x + d.width / 2.0, p.y + d.height / 2.0), 10);
+        ripara.invoke_accessible_default_action();
+        assert_eq!(ui.get_strumento(), 0, "Ripara non si sceglie");
+        // nel cassetto il clic su «+» non arriva a ciò che sta sotto
+        ui.window().set_size(slint::LogicalSize::new(1000.0, 760.0));
+        ui.set_cassetto_aperto(true);
+        for _ in 0..4 {
+            gira();
+        }
+        let piu = cursore(&ui, "Aggiungi livello");
+        let (p, d) = (piu.absolute_position(), piu.size());
+        clic_lungo(&ui, (p.x + d.width / 2.0, p.y + d.height / 2.0), 10);
+        assert!(ui.get_cassetto_aperto(), "il cassetto resta aperto");
+    }
+
+    #[test]
+    fn con_una_foto_vera_lo_zoom_non_si_mostra() {
+        let (ui, _s) = tante_foto("zoom", 2, 0);
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, "Zoom 52%")
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn i_menu_a_comparsa_sono_alti_una_riga() {
+        let (ui, _s) = con_ritaglio();
+        for nome in ["Metodo di fusione", "Predefinito del bianco", "Rapporto"] {
+            assert_eq!(cursore(&ui, nome).size().height, 28.0, "{nome}");
+        }
+    }
+
+    #[test]
+    fn un_clic_breve_sulla_traccia_vale_anche_se_il_pannello_scorre() {
+        let ui = nuova();
+        for altezza in [760.0, 900.0] {
+            ui.window()
+                .set_size(slint::LogicalSize::new(1440.0, altezza));
+            gira();
+            assert_eq!(
+                ui.get_corsa_regolazioni() > 0.0,
+                altezza == 760.0,
+                "a {altezza} px"
+            );
+            let valore = || cursore(&ui, "Esposizione").accessible_value().unwrap();
+            let e = cursore(&ui, "Esposizione");
+            let (p, d) = (e.absolute_position(), e.size());
+            let traccia = |parte: f32| (p.x + d.width * parte, p.y + 28.0);
+            for (ms, parte, atteso) in [
+                (0, 0.6, "+1,00"),
+                (50, 0.7, "+2,00"),
+                (90, 0.8, "+3,00"),
+                (150, 0.9, "+4,00"),
+            ] {
+                // ben oltre l'intervallo del doppio clic
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+                clic_lungo(&ui, traccia(parte), ms);
+                assert_eq!(valore(), atteso, "clic di {ms} ms a {altezza} px");
+            }
+            // doppio clic: torna al valore di partenza
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+            clic_lungo(&ui, traccia(0.8), 40);
+            clic_lungo(&ui, traccia(0.8), 40);
+            assert_eq!(valore(), "0", "doppio clic a {altezza} px");
+            // trascinamento orizzontale, dopo un momento fermi
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let button = PointerEventButton::Left;
+            let pos = |q: (f32, f32)| slint::LogicalPosition::new(q.0, q.1);
+            let w = ui.window();
+            w.dispatch_event(WindowEvent::PointerMoved {
+                position: pos(traccia(0.5)),
+            });
+            w.dispatch_event(WindowEvent::PointerPressed {
+                position: pos(traccia(0.5)),
+                button,
+            });
+            gira();
+            w.dispatch_event(WindowEvent::PointerMoved {
+                position: pos(traccia(0.9)),
+            });
+            w.dispatch_event(WindowEvent::PointerReleased {
+                position: pos(traccia(0.9)),
+                button,
+            });
+            assert_eq!(valore(), "+4,00", "trascinamento a {altezza} px");
+            // trascinamento verticale dalla traccia: scorre il pannello e il valore resta
+            if altezza == 760.0 {
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+                let (x, y) = traccia(0.2);
+                trascina_puntatore(&ui, (x, y), (x, y - 60.0));
+                for _ in 0..30 {
+                    gira();
+                }
+                // a 760 px la corsa è di pochi pixel: si arriva in fondo
+                let (scorso, corsa) =
+                    (ui.get_scorrimento_regolazioni(), ui.get_corsa_regolazioni());
+                assert!(
+                    (scorso + corsa).abs() < 1.0,
+                    "non scorre: {scorso} su {corsa}"
+                );
+                assert_eq!(valore(), "+4,00", "scorrendo il valore non cambia");
+            }
+        }
+    }
+
+    // --- dopo la seconda revisione ---
+
+    /// Fa fallire la scrittura del temporaneo accanto a `foto`, lasciando leggibile il file accanto.
+    fn occupa_temporaneo(foto: &Path) -> PathBuf {
+        let nome = foto.file_name().unwrap().to_string_lossy();
+        let t = foto.with_file_name(format!(".{nome}.xmp.{}.tmp", std::process::id()));
+        std::fs::create_dir(&t).unwrap();
+        t
+    }
+
+    /// Un XMP di un altro programma, senza il blocco di Dodgeburn.
+    const DI_ALTRI: &str = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:darktable=\"http://darktable.sf.net/\" darktable:history_end=\"3\"/></rdf:RDF></x:xmpmeta>";
+
+    fn piu_nuova(foto: &Path) -> String {
+        sidecar::salva(foto, &Ricetta::default()).unwrap();
+        let file = sidecar::percorso(foto);
+        let testo = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("Versione>2<", "Versione>9<")
+            .replace("Versione=\"2\"", "Versione=\"9\"");
+        std::fs::write(&file, &testo).unwrap();
+        testo
+    }
+
+    #[test]
+    fn un_file_rotto_e_una_scrittura_fallita_restano_in_sospeso_anche_annullando() {
+        let d = cartella_di_prova("rotto-fallita", &["a.jpg"]);
+        let a = d.join("a.jpg");
+        sidecar::salva(&a, &una_ricetta(40.0)).unwrap();
+        let (ui, s) = con_salvataggio(&d);
+        std::fs::write(sidecar::percorso(&a), "<x:xmpmeta").unwrap();
+        let temp = occupa_temporaneo(&a);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        scrivi_subito(&s, &a);
+        s.annulla();
+        // non è «salvata»: si riprova, e se la scrittura non riesce ancora lo si dice
+        assert_ne!(ui.get_stato_salvataggio(), "Modifiche salvate");
+        scrivi_subito(&s, &a);
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
+        std::fs::remove_dir(temp).unwrap();
+        chiudi(&ui);
+        assert!(!ui.window().is_visible());
+        assert_eq!(letta(&a), una_ricetta(40.0), "la chiusura ha riprovato");
+    }
+
+    #[test]
+    fn tornando_su_una_foto_senza_il_suo_blocco_vale_la_memoria() {
+        let d = cartella_di_prova("senza-blocco", &["a.jpg", "b.jpg"]);
+        let (a, b) = (d.join("a.jpg"), d.join("b.jpg"));
+        std::fs::write(sidecar::percorso(&b), DI_ALTRI).unwrap();
+        let (ui, s) = con_salvataggio(&d);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        vai(&ui, &s, 1);
+        attendi_scritture(&s);
+        // una foto mai toccata non riscrive il file di un altro programma
+        vai(&ui, &s, 0);
+        std::fs::write(sidecar::percorso(&a), DI_ALTRI).unwrap();
+        vai(&ui, &s, 1);
+        attendi_scritture(&s);
+        assert_eq!(
+            std::fs::read_to_string(sidecar::percorso(&b)).unwrap(),
+            DI_ALTRI
+        );
+        vai(&ui, &s, 0);
+        attendi_scritture(&s);
+        gira();
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        assert_eq!(letta(&a).regolazioni.esposizione, 0.5);
+        let testo = std::fs::read_to_string(sidecar::percorso(&a)).unwrap();
+        assert!(testo.contains("history_end"), "{testo}");
+        s.annulla();
+        assert_eq!(valore(&s, "Esposizione"), 0.0);
+    }
+
+    #[test]
+    fn tornando_su_una_foto_che_non_si_legge_resta_la_memoria() {
+        let d = cartella_di_prova("non-si-legge", &["a.jpg", "b.jpg"]);
+        let a = d.join("a.jpg");
+        let (ui, s) = con_salvataggio(&d);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        vai(&ui, &s, 1);
+        attendi_scritture(&s);
+        std::fs::remove_file(sidecar::percorso(&a)).unwrap();
+        blocca(&a);
+        vai(&ui, &s, 0);
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        assert!(
+            avviso(&ui).contains("non si può leggere"),
+            "{}",
+            avviso(&ui)
+        );
+        s.annulla();
+        assert_eq!(valore(&s, "Esposizione"), 0.0);
+        s.ripeti();
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        // non si scrive, nemmeno se intanto torna leggibile
+        std::fs::remove_dir(sidecar::percorso(&a)).unwrap();
+        imposta(&ui, &s.modelli, "Esposizione", 1.0);
+        chiudi(&ui);
+        assert!(!sidecar::percorso(&a).exists());
+    }
+
+    #[test]
+    fn un_file_accanto_sparito_azzera_la_foto_e_annulla_la_riporta() {
+        let d = cartella_di_prova("sparito", &["a.jpg", "b.jpg"]);
+        let a = d.join("a.jpg");
+        let (ui, s) = con_salvataggio(&d);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        vai(&ui, &s, 1);
+        attendi_scritture(&s);
+        std::fs::remove_file(sidecar::percorso(&a)).unwrap();
+        vai(&ui, &s, 0);
+        assert_eq!(valore(&s, "Esposizione"), 0.0, "vale il disco");
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+        assert!(!sidecar::percorso(&a).exists());
+        s.annulla();
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        chiudi(&ui);
+        assert_eq!(letta(&a).regolazioni.esposizione, 0.5);
+    }
+
+    #[test]
+    fn un_rifiuto_per_versione_piu_nuova_dice_il_motivo_vero() {
+        let d = cartella_di_prova("rifiuto", &["a.jpg"]);
+        let a = d.join("a.jpg");
+        let (ui, s) = con_salvataggio(&d);
+        let testo = piu_nuova(&a); // arriva mentre la foto è aperta
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        scrivi_subito(&s, &a);
+        assert!(
+            avviso(&ui).contains("versione più nuova"),
+            "{}",
+            avviso(&ui)
+        );
+        chiudi(&ui);
+        let conferma = etichetta(&ui, "Conferma").expect("la conferma");
+        assert!(conferma.contains("versione più nuova"), "{conferma}");
+        assert_eq!(
+            std::fs::read_to_string(sidecar::percorso(&a)).unwrap(),
+            testo
+        );
+    }
+
+    #[test]
+    fn pagsu_e_paggiu_passano_oltre_una_foto_che_non_si_apre() {
+        use slint::platform::Key;
+        let d = cartella_di_prova("salta", &["a.jpg", "c.jpg"]);
+        std::fs::write(d.join("b.jpg"), b"x").unwrap();
+        let (ui, s) = con_salvataggio(&d);
+        let premi_e_attendi = |tasto| {
+            premi(&ui, tasto);
+            attendi(&s);
+            gira();
+            ui.get_nome_file().to_string()
+        };
+        assert_eq!(premi_e_attendi(Key::PageDown), "a.jpg");
+        assert_eq!(ui.get_stato_salvataggio(), "Foto non apribile");
+        assert_eq!(premi_e_attendi(Key::PageDown), "c.jpg");
+        assert_eq!(premi_e_attendi(Key::PageUp), "c.jpg");
+        assert_eq!(premi_e_attendi(Key::PageUp), "a.jpg");
+        // dopo un errore, tornare indietro di uno resta sulla foto in finestra
+        assert_eq!(premi_e_attendi(Key::PageDown), "a.jpg");
+        assert_eq!(premi_e_attendi(Key::PageUp), "a.jpg");
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+    }
+
+    /// Trascina la striscia in fretta e rilascia: resta a scorrere per inerzia.
+    fn lancia_striscia(ui: &Finestra, x: f32, y: f32) {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let w = ui.window();
+        let button = PointerEventButton::Left;
+        let pos = |x: f32| slint::LogicalPosition::new(x, y);
+        let passa =
+            |ms| i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(ms));
+        w.dispatch_event(WindowEvent::PointerMoved { position: pos(x) });
+        w.dispatch_event(WindowEvent::PointerPressed {
+            position: pos(x),
+            button,
+        });
+        for k in 1..=7 {
+            passa(16);
+            w.dispatch_event(WindowEvent::PointerMoved {
+                position: pos(x - 50.0 * k as f32),
+            });
+        }
+        w.dispatch_event(WindowEvent::PointerReleased {
+            position: pos(x - 350.0),
+            button,
+        });
+        passa(16);
+    }
+
+    #[test]
+    fn l_inerzia_della_striscia_non_porta_via_la_foto_scelta() {
+        use slint::platform::Key;
+        let (ui, s) = tante_foto("inerzia", 40, 0);
+        let (sx, dx) = estremi_striscia(&ui);
+        let y = casella(&ui, 0).2;
+        lancia_striscia(&ui, dx - 100.0, y);
+        premi(&ui, Key::PageDown);
+        attendi(&s);
+        for _ in 0..30 {
+            gira();
+        }
+        let (a, b, _) = casella(&ui, 1);
+        assert!(a >= sx && b <= dx, "la 01 è fuori vista: {a}..{b}");
+        // anche la rotella ferma l'inerzia
+        lancia_striscia(&ui, dx - 100.0, y);
+        rotella(&ui, ((sx + dx) / 2.0, y), 0.0, 10000.0);
+        for _ in 0..30 {
+            gira();
+        }
+        let a = casella(&ui, 0).0;
+        assert!(
+            (a - sx - 12.0).abs() < 2.0,
+            "in cima e ferma: {a} contro {sx}"
+        );
+    }
+
+    #[test]
+    fn due_dita_sulla_striscia_seguono_il_gesto_anche_con_un_po_di_orizzontale() {
+        use slint::platform::WindowEvent;
+        let (ui, _s) = tante_foto("diagonale", 16, 0);
+        let (sx, dx) = estremi_striscia(&ui);
+        let position = slint::LogicalPosition::new((sx + dx) / 2.0, casella(&ui, 0).2);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        let prima = casella(&ui, 5).0;
+        for (delta_x, delta_y) in [
+            (0.0, -1.0),
+            (-1.0, -1.0),
+            (-2.0, -20.0),
+            (-2.0, -30.0),
+            (-1.0, -30.0),
+            (-1.0, -10.0),
+        ] {
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x,
+                delta_y,
+            });
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(10));
+        }
+        for _ in 0..20 {
+            gira();
+        }
+        let mossa = prima - casella(&ui, 5).0;
+        assert!((mossa - 92.0).abs() < 1.0, "{mossa} px su 92");
+    }
+
+    #[test]
+    fn un_trascinamento_cominciato_su_un_altra_foto_non_tocca_quella_nuova() {
+        use slint::LogicalPosition;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let d = cartella_di_prova("presa", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        let e = cursore(&ui, "Esposizione");
+        let (p, m) = (e.absolute_position(), e.size());
+        let a = |x: f32| LogicalPosition::new(p.x + m.width * x, p.y + 28.0);
+        let button = PointerEventButton::Left;
+        let w = ui.window();
+        let premi = || {
+            w.dispatch_event(WindowEvent::PointerMoved { position: a(0.6) });
+            w.dispatch_event(WindowEvent::PointerPressed {
+                position: a(0.6),
+                button,
+            });
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(1));
+        };
+        premi();
+        assert!((valore(&s, "Esposizione") - 1.0).abs() < 1e-3);
+        vai(&ui, &s, 1);
+        for x in [0.61, 0.9] {
+            w.dispatch_event(WindowEvent::PointerMoved { position: a(x) });
+        }
+        w.dispatch_event(WindowEvent::PointerReleased {
+            position: a(0.9),
+            button,
+        });
+        gira();
+        assert_eq!(valore(&s, "Esposizione"), 0.0);
+        assert!(!s.salvataggio.running());
+        // il clic dopo vale di nuovo
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+        premi();
+        assert!((valore(&s, "Esposizione") - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn un_riquadro_tirato_mentre_cambia_la_foto_non_tocca_quella_nuova() {
+        use slint::LogicalPosition;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let d = cartella_di_prova("presa-riquadro", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglia::da_riga(&ui, &s, "");
+        gira();
+        let (x, y, _, _) = riquadro(&ui);
+        let w = ui.window();
+        let button = PointerEventButton::Left;
+        let position = LogicalPosition::new(x, y);
+        w.dispatch_event(WindowEvent::PointerMoved { position });
+        w.dispatch_event(WindowEvent::PointerPressed { position, button });
+        vai(&ui, &s, 1);
+        let position = LogicalPosition::new(x + 60.0, y + 40.0);
+        w.dispatch_event(WindowEvent::PointerMoved { position });
+        w.dispatch_event(WindowEvent::PointerReleased { position, button });
+        gira();
+        assert!(s.ricetta().ritaglio.is_none() && !s.ritaglio.borrow().aperto());
+        assert!(!sidecar::percorso(&d.join("b.jpg")).exists());
+    }
+
+    #[test]
+    fn un_trascinamento_rapido_arriva_dove_sta_il_puntatore() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let ui = nuova();
+        for altezza in [760.0, 900.0] {
+            ui.window()
+                .set_size(slint::LogicalSize::new(1440.0, altezza));
+            gira();
+            let e = cursore(&ui, "Esposizione");
+            let (p, d) = (e.absolute_position(), e.size());
+            let pos = |x: f32| slint::LogicalPosition::new(p.x + d.width * x, p.y + 28.0);
+            let button = PointerEventButton::Left;
+            let w = ui.window();
+            let passa = |ms| {
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(ms))
+            };
+            for fermo in [0, 300] {
+                passa(2000);
+                w.dispatch_event(WindowEvent::PointerMoved { position: pos(0.6) });
+                w.dispatch_event(WindowEvent::PointerPressed {
+                    position: pos(0.6),
+                    button,
+                });
+                for x in [0.7, 0.8, 0.9] {
+                    passa(29);
+                    w.dispatch_event(WindowEvent::PointerMoved { position: pos(x) });
+                }
+                passa(fermo);
+                w.dispatch_event(WindowEvent::PointerReleased {
+                    position: pos(0.9),
+                    button,
+                });
+                passa(200);
+                assert_eq!(
+                    cursore(&ui, "Esposizione").accessible_value().unwrap(),
+                    "+4,00",
+                    "a {altezza} px, {fermo} ms fermi"
+                );
+            }
+        }
+    }
+
+    /// Un'apertura già partita il cui risultato è pronto, come se il thread avesse appena finito.
+    fn apertura_pronta(s: &Sessione, i: usize) {
+        let foto = s.raccolta.borrow().foto[i].clone();
+        let motore = s.motore.borrow().clone().unwrap();
+        let (invia, ricevi) = std::sync::mpsc::channel();
+        invia.send(apri_foto(foto, motore, true)).unwrap();
+        s.voluta.set(Some(i));
+        *s.in_arrivo.borrow_mut() = Some((i, ricevi));
+    }
+
+    #[test]
+    fn con_la_conferma_aperta_una_foto_gia_partita_aspetta() {
+        let d = cartella_di_prova("in-volo", &["a.jpg", "b.jpg"]);
+        let altra = cartella_di_prova("in-volo-altra", &["x.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        blocca(&d.join("a.jpg"));
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        chiudi(&ui);
+        apertura_pronta(&s, 1);
+        s.foto_arrivata();
+        assert_eq!(ui.get_nome_file(), "a.jpg", "foto sotto il foglio");
+        let (invia, ricevi) = std::sync::mpsc::channel();
+        let motore = s.motore.borrow().clone();
+        invia
+            .send(apri_nuova_cartella(&altra, motore, true))
+            .unwrap();
+        *s.cartella_in_arrivo.borrow_mut() = Some(ricevi);
+        s.cartella_arrivata();
+        assert_eq!(ui.get_nome_file(), "a.jpg", "cartella sotto il foglio");
+        // con «Annulla» quello che aspettava entra
+        pulsante(&ui, "Annulla").invoke_accessible_default_action();
+        gira();
+        s.foto_arrivata();
+        assert_eq!(ui.get_nome_file(), "b.jpg");
+        s.cartella_arrivata();
+        assert_eq!(ui.get_nome_file(), "x.jpg");
     }
 }

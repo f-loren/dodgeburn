@@ -28,6 +28,27 @@ fn e_foto(p: &Path) -> bool {
         && p.is_file()
 }
 
+/// Il nome vero di una cartella, senza `..` né collegamenti: così una foto ha un nome solo, comunque la si chieda.
+pub fn vera(c: &Path) -> PathBuf {
+    senza_prefisso(std::fs::canonicalize(c).unwrap_or_else(|_| c.to_path_buf()))
+}
+
+/// Windows dà il nome «verbatim» (`\\?\C:\…`), che in finestra non deve comparire.
+fn senza_prefisso(p: PathBuf) -> PathBuf {
+    let Some(s) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return p;
+    };
+    if let Some(rete) = s.strip_prefix(r"UNC\") {
+        return format!(r"\\{rete}").into();
+    }
+    // senza lettera di unità (`Volume{…}`) il prefisso serve
+    if s.as_bytes().get(1) == Some(&b':') {
+        s.into()
+    } else {
+        p
+    }
+}
+
 /// `percorso` è una cartella (si parte dalla prima foto) o una foto (si apre la sua cartella su di lei).
 pub fn apri(percorso: &Path) -> Result<Elenco, String> {
     let (cartella, scelta) = if percorso.is_dir() {
@@ -40,6 +61,8 @@ pub fn apri(percorso: &Path) -> Result<Elenco, String> {
             .to_path_buf();
         (c, Some(percorso.to_path_buf()))
     };
+    // il nome vero si dà qui, da dove passano sia l'argomento sia il dialogo
+    let cartella = vera(&cartella);
     let mut foto: Vec<PathBuf> = std::fs::read_dir(&cartella)
         .map_err(|e| format!("{}: {e}", cartella.display()))?
         .flatten()
@@ -71,6 +94,18 @@ pub fn apri(percorso: &Path) -> Result<Elenco, String> {
 #[cfg(test)]
 mod prove {
     use super::*;
+
+    #[test]
+    fn il_prefisso_di_windows_non_arriva_in_finestra() {
+        for (da, a) in [
+            (r"\\?\C:\Foto", r"C:\Foto"),
+            (r"\\?\UNC\server\foto", r"\\server\foto"),
+            (r"\\?\Volume{1}\foto", r"\\?\Volume{1}\foto"),
+            ("/foto", "/foto"),
+        ] {
+            assert_eq!(senza_prefisso(da.into()), PathBuf::from(a));
+        }
+    }
 
     #[test]
     fn elenca_le_foto_in_ordine_e_salta_il_resto() {

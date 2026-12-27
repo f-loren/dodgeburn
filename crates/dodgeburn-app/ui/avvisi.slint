@@ -1,0 +1,78 @@
+// Avviso fisso e foglio di conferma (DESIGN.md §4 e §8).
+import { Tema } from "tema.slint";
+import { Vetro, Icona, Pulsante } from "componenti.slint";
+
+// Striscia di vetro pieno sotto la barra in alto, con icona ambra; resta finché dura la causa. Va a capo.
+export component Avviso inherits Vetro {
+    in property <string> testo;
+    pieno: true;
+    border-radius: Tema.r-barra;
+    height: riga.preferred-height;
+    accessible-role: groupbox;
+    accessible-label: root.testo;
+    riga := HorizontalLayout {
+        padding: Tema.distanza;
+        padding-left: Tema.margine;
+        padding-right: Tema.margine;
+        spacing: Tema.distanza;
+        Icona {
+            icona: @image-url("../assets/icone/triangle-alert.svg");
+            colore: Tema.avviso;
+            y: (parent.height - self.height) / 2;
+        }
+        Text {
+            text: root.testo;
+            color: Tema.testo;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
+// Sta sopra tutta la finestra e ferma i clic; i tasti li ferma la finestra. «Annulla» è il predefinito.
+export component Conferma inherits Rectangle {
+    in property <string> titolo;
+    in property <string> testo;
+    in property <string> azione;
+    // con la tastiera è scelta l'azione, invece di «Annulla»
+    in property <bool> su-azione;
+    callback confermato();
+    callback annullato();
+    background: Tema.velo-foglio;
+    accessible-role: groupbox;
+    accessible-label: root.titolo + ". " + root.testo;
+    TouchArea { scroll-event => { accept } }
+    Vetro {
+        pieno: true;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(Tema.larghezza-foglio, parent.width - 2 * Tema.margine);
+        height: colonna.preferred-height;
+        colonna := VerticalLayout {
+            padding: Tema.margine;
+            spacing: Tema.distanza;
+            Text {
+                text: root.titolo;
+                color: Tema.testo;
+                font-size: Tema.corpo-foglio;
+                font-weight: Tema.peso-titolo;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+            Text {
+                text: root.testo;
+                color: Tema.testo-2;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: Tema.distanza;
+                padding-top: Tema.distanza;
+                Pulsante { testo: root.azione; stile: 2; scelto: root.su-azione; premuto => { root.confermato(); } }
+                Pulsante { testo: "Annulla"; stile: 1; scelto: !root.su-azione; premuto => { root.annullato(); } }
+            }
+        }
+    }
+}

@@ -1180,6 +1180,7 @@ version = "0.0.0"
 dependencies = [
  "dodgeburn-motore",
  "i-slint-backend-testing",
+ "objc2 0.6.5",
  "png 0.17.16",
  "rfd",
  "slint",
@@ -1204,6 +1205,7 @@ dependencies = [
  "moxcms",
  "pollster 0.4.0",
  "rawler",
+ "roxmltree",
  "serde",
  "serde_json",
  "wgpu",

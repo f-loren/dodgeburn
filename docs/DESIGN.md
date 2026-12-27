@@ -78,7 +78,7 @@ Uno per tipo, come chiede la SPEC §3.9.
 - **Menu a comparsa** per scelte lunghe (fusione, rapporto, lato lungo, bilanciamento predefinito).
 - **Riga di livello**: occhio, miniatura, nome e riga secondaria, miniatura della maschera. Il livello di base ha il lucchetto al posto dell'occhio.
 - **Riga di sottomaschera**: cerchio «somma» o «sottrae» (il secondo pieno, in rosso maschera), icona del tipo, nome, anteprima.
-- **Pillola di attesa**: indicatore, verbo al presente («Riparo…»), pulsante «Ferma». Non blocca niente. Sta sempre nello stesso posto, al centro sopra la striscia, così non copre il punto in cui si lavora. Stessa forma per Seleziona soggetto e per l'esportazione.
+- **Pillola di attesa**: indicatore, forma neutra («Riparazione in corso…»), pulsante «Ferma». Non blocca niente. Sta sempre nello stesso posto, al centro sopra la striscia, così non copre il punto in cui si lavora. Stessa forma per Seleziona soggetto e per l'esportazione.
 - **Avviso fisso**: striscia di vetro pieno sotto la barra in alto, con icona ambra; resta finché dura la causa. Se c'è anche la barra di contesto, l'avviso sta sopra e la barra scende sotto di lui (schermata 09).
 
 ## 5. Schermate
@@ -117,7 +117,7 @@ Quasi nessuno, come misurato su Photomator (`passaggio.md` §3): la fluidità è
 
 ## 7. Testi
 
-Italiano, frasi normali con l'iniziale maiuscola solo alla prima parola. I pulsanti dicono l'azione («Scarica», «Non scaricare», «Esporta», «Ferma», «Fine»). Su Mac «clic», mai «tocca». Gli avvisi dicono che cosa è successo e che cosa si può fare: «Modifiche non salvate. La cartella è in sola lettura: puoi continuare a lavorare ed esportare in un'altra cartella.»
+Italiano, frasi normali con l'iniziale maiuscola solo alla prima parola. I pulsanti dicono l'azione («Scarica», «Non scaricare», «Esporta», «Ferma», «Fine»). Su Mac «clic», mai «tocca». I testi di stato non parlano in prima persona. Gli avvisi dicono che cosa è successo e che cosa si può fare: «Modifiche non salvate. La cartella è in sola lettura: puoi continuare a lavorare ed esportare in un'altra cartella.»
 
 ## 8. Vietato
 

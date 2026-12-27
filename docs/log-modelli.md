@@ -13,3 +13,4 @@
 - 2026-12-08 · schermata 06 del ritaglio (riquadro, maniglie, terzi, Angolo, rapporti, quarti) e foto ritagliata dopo Fine · livello 1 (Sonnet) → 1 · nessuna scalata (un bug trovato dalle prove: lato negativo con un trascinamento enorme) · PR aperta · non misurato
 - 2026-12-08 · ritaglio e livelli (con maschere di ogni forma) nel sidecar XMP, ricarica al cambio foto, cronologia dell'annulla (cursori, ritaglio, livelli) · livello 1 (Sonnet) → 1 · nessuna scalata · PR aperta · non misurato
 - 2026-12-08 · prove sul Mac (Apri cartella, ritaglio col mouse, tempi): corretti i segmenti Regola/Ritaglia/Ripara che non rispondevano al clic e le maniglie tagliate · livello 1 (Sonnet) → 1 · nessuna · PR aperta, 152+1 prove verdi sul Mac · non misurato
+- 2026-12-27 · difetti dell'app dopo la descrizione dell'interfaccia (perdite di lavoro, striscia, comandi senza funzione) · livello 3 (Master e scrittori) → 3 · nessuna scalata · due giri di revisione, PR #33 · non misurato

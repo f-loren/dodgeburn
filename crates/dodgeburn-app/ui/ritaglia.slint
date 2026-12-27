@@ -32,6 +32,8 @@ export global Ritagliatore {
     callback scambia();
     callback ruota();
     callback ripristina();
+    // Esc: via il riquadro in modifica, resta il ritaglio di prima
+    callback scarta();
 }
 
 // Lo spazio della foto: foto girata, velo, riquadro, griglia e maniglie.
@@ -146,7 +148,7 @@ component Riquadro inherits Rectangle {
     fs := FocusScope {
         accessible-role: groupbox;
         accessible-label: "Riquadro di ritaglio";
-        accessible-description: "Frecce per spostarlo, Maiusc e frecce per ridimensionarlo, Invio per finire";
+        accessible-description: "Frecce per spostarlo, Maiusc e frecce per ridimensionarlo, Invio per finire, Esc per abbandonare";
         key-pressed(e) => {
             let passo = (e.modifiers.shift ? 10.0 : 1.0) / root.scala;
             if e.text == Key.Return { root.fine(); return accept; }
@@ -224,6 +226,7 @@ export component SchermataRitaglio inherits Rectangle {
                 y: (parent.height - self.height) / 2;
                 testo: Ritagliatore.rapporto;
                 nome: "Rapporto";
+                attivo: root.strumento == 1;
                 freccia: @image-url("../assets/icone/chevron-down.svg");
                 segno: @image-url("../assets/icone/check.svg");
                 voci: Ritagliatore.voci;

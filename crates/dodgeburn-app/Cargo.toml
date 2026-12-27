@@ -17,3 +17,7 @@ slint-build.workspace = true
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
+
+# Esci su Mac (src/mac.rs); la stessa versione che porta l'interfaccia
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"

@@ -35,7 +35,15 @@ pub struct Sviluppo {
 impl Sviluppo {
     /// Il motore sulla GPU: si crea una volta e serve a tutte le foto della cartella.
     pub fn motore() -> Result<Arc<Motore>, Errore> {
-        Ok(Arc::new(Motore::nuovo(software_da_ambiente())?))
+        let nuovo = || Motore::nuovo(software_da_ambiente()).map(Arc::new);
+        // nelle prove un dispositivo solo per tutte: uno per prova non si libera, e con WARP la memoria finisce
+        #[cfg(test)]
+        {
+            static UNO: std::sync::OnceLock<Arc<Motore>> = std::sync::OnceLock::new();
+            Ok(UNO.get_or_init(|| nuovo().expect("il motore")).clone())
+        }
+        #[cfg(not(test))]
+        nuovo()
     }
 
     pub fn apri(percorso: &Path, motore: Arc<Motore>) -> Result<Self, Errore> {
@@ -267,6 +275,15 @@ pub fn regolazioni(centro: f32, blocchi: &[Rc<VecModel<Parametro>>]) -> Regolazi
 #[cfg(test)]
 mod prove {
     use super::*;
+
+    /// Ogni dispositivo in più non si libera: con WARP, su Windows, la memoria finisce.
+    #[test]
+    fn le_prove_usano_un_motore_solo() {
+        assert!(Arc::ptr_eq(
+            &Sviluppo::motore().unwrap(),
+            &Sviluppo::motore().unwrap()
+        ));
+    }
 
     #[test]
     fn la_temperatura_di_partenza_non_cambia_niente_e_gli_estremi_sono_pieni() {
