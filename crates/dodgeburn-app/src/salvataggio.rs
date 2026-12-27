@@ -2,7 +2,7 @@
 //! si può aspettare che sia tutto sul disco. Qui anche che cosa si ricorda di una foto le cui modifiche non stanno
 //! (ancora) nel file, e come si dice il perché.
 
-use dodgeburn_motore::sidecar::{self, Ricetta};
+use dodgeburn_motore::sidecar::{self, Esito, Ricetta};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
@@ -35,12 +35,21 @@ pub enum Causa {
 
 impl Causa {
     fn di(e: &std::io::Error, foto: &Path) -> Self {
+        Self::di_su(e, foto, cfg!(unix))
+    }
+
+    /// `unix`: l'attributo «sola lettura» di una cartella vieta di scrivere. Su Windows no (la cartella Immagini lo
+    /// ha di norma), quindi lì un rifiuto resta una questione di permessi.
+    fn di_su(e: &std::io::Error, foto: &Path, unix: bool) -> Self {
         let cartella_protetta = || {
-            foto.parent()
+            unix && foto
+                .parent()
                 .and_then(|c| c.metadata().ok())
                 .is_some_and(|m| m.permissions().readonly())
         };
         match e.kind() {
+            // il rifiuto di `salva_io`: porta un errore dentro, quelli del sistema operativo no
+            ErrorKind::Unsupported if e.get_ref().is_some() => Self::PiuNuova,
             ErrorKind::ReadOnlyFilesystem => Self::SolaLettura,
             ErrorKind::PermissionDenied if cartella_protetta() => Self::SolaLettura,
             ErrorKind::PermissionDenied => Self::Permessi,
@@ -136,6 +145,17 @@ pub struct Scritta {
     pub ricetta: Ricetta,
     /// riuscita: con la copia tenuta del file trovato, se è servita
     pub esito: Result<Option<PathBuf>, Causa>,
+    /// fallita, e accanto alla foto non c'è più la ricetta che si sapeva
+    pub persa: bool,
+}
+
+/// Il file accanto è sparito o si è rotto: quello che si sapeva scritto (`nota`) non c'è più.
+fn persa(foto: &Path, nota: Option<&Ricetta>) -> bool {
+    match sidecar::leggi(foto) {
+        Ok(Esito::Illeggibile { .. }) => true,
+        Ok(Esito::Nuovo) => nota.is_some_and(|n| *n != Ricetta::default()),
+        _ => false,
+    }
 }
 
 pub struct Fila {
@@ -160,6 +180,7 @@ impl Fila {
                     eprintln!("errore: ricetta non salvata: {e}");
                     Causa::di(&e, &foto)
                 });
+                let persa = esito.is_err() && persa(&foto, nota.as_ref());
                 if esito.is_ok() {
                     sue.lock().unwrap().insert(foto.clone(), ricetta.clone());
                 }
@@ -168,6 +189,7 @@ impl Fila {
                     foto,
                     ricetta,
                     esito,
+                    persa,
                 };
                 if fatto.send(scritta).is_err() {
                     return;
@@ -220,7 +242,11 @@ mod prove {
         let mut p = std::fs::metadata(&d).unwrap().permissions();
         p.set_readonly(true);
         std::fs::set_permissions(&d, p.clone()).unwrap();
-        assert_eq!(di(ErrorKind::PermissionDenied), Causa::SolaLettura);
+        let rifiuto = |unix| Causa::di_su(&ErrorKind::PermissionDenied.into(), &foto, unix);
+        assert_eq!(rifiuto(true), Causa::SolaLettura);
+        assert_eq!(rifiuto(false), Causa::Permessi, "su Windows");
+        // «non supportato» dal sistema operativo non è il rifiuto di una ricetta più nuova
+        assert_eq!(di(ErrorKind::Unsupported), Causa::Scrittura);
         #[allow(clippy::permissions_set_readonly_false)]
         p.set_readonly(false);
         std::fs::set_permissions(&d, p).unwrap();

@@ -11,8 +11,21 @@ thread_local! {
 }
 
 /// La risposta ad AppKit: 1 (`NSTerminateNow`) o 0 (`NSTerminateCancel`).
-unsafe extern "C-unwind" fn deve_terminare(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
-    ESCI.with_borrow(|f| usize::from(f.as_ref().is_none_or(|f| f())))
+unsafe extern "C-unwind" fn deve_terminare(
+    _: *mut AnyObject,
+    _: Sel,
+    app: *mut AnyObject,
+) -> usize {
+    let si = ESCI.with_borrow(|f| f.as_ref().is_none_or(|f| f()));
+    if !si {
+        // la domanda va vista: con l'app nascosta (Cmd+H) o dietro un'altra, Esci sembrerebbe non fare niente
+        // SAFETY: `app` è la NSApplication che sta chiedendo, sul thread principale
+        unsafe {
+            let _: () = msg_send![app, unhide: std::ptr::null_mut::<AnyObject>()];
+            let _: () = msg_send![app, activateIgnoringOtherApps: true];
+        }
+    }
+    usize::from(si)
 }
 
 /// Da chiamare sul thread principale dopo aver creato la finestra (il delegato lo mette il ciclo di winit).

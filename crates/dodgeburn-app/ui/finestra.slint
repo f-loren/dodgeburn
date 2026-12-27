@@ -1,12 +1,12 @@
 import { Tema } from "tema.slint";
-import { Voce, Parametro, Vetro, Icona, Cursore, Pulsante, PulsanteIcona, Segmenti, MenuAComparsa } from "componenti.slint";
+import { Voce, Parametro, Vetro, Icona, Cursore, Pulsante, PulsanteIcona, Segmenti, MenuAComparsa, FotoInFinestra } from "componenti.slint";
 import { SchermataRitaglio, Ritagliatore } from "ritaglia.slint";
 import { Avviso, Conferma } from "avvisi.slint";
 import "../assets/fonts/Inter-Regular.ttf";
 import "../assets/fonts/Inter-Medium.ttf";
 import "../assets/fonts/Inter-SemiBold.ttf";
 
-export { Parametro, Ritagliatore }
+export { Parametro, Ritagliatore, FotoInFinestra }
 
 export struct Livello {
     nome: string,
@@ -232,7 +232,11 @@ export component Finestra inherits Window {
         let x = max(
             min(fl-striscia.content-x, fl-striscia.width - Tema.sfumatura-striscia - sinistra - Tema.miniatura-w),
             Tema.sfumatura-striscia - sinistra);
-        fl-striscia.content-x = clamp(x, fl-striscia.width - fl-striscia.content-width, 0px);
+        root.porta-striscia(x);
+    }
+    // Assegnare `content-x` non ferma l'inerzia di un trascinamento, che ripartirebbe dal punto nuovo: `scroll-to` sì.
+    function porta-striscia(x: length) {
+        fl-striscia.scroll-to({ x: -clamp(x, fl-striscia.width - fl-striscia.content-width, 0px), y: 0px }, ScrollBehavior.instant);
     }
     in property <[Parametro]> bianco;
     in property <[Parametro]> luce;
@@ -597,8 +601,7 @@ export component Finestra inherits Window {
         clip: true;
         accessible-role: list;
         accessible-label: "Foto della cartella";
-        // Scorre con il trascinamento e, da sé, con lo scorrimento orizzontale; quello verticale (rotella, o due
-        // dita in su e in giù) lo ignorerebbe, e lo porta di lato l'area qui dentro.
+        // Scorre con il trascinamento; rotella e due dita, in ogni verso, le porta di lato l'area qui dentro.
         fl-striscia := Flickable {
             content-width: max(self.width,
                 2 * Tema.margine-striscia + root.striscia.length * (Tema.miniatura-w + Tema.spazio-miniature) - Tema.spazio-miniature);
@@ -608,9 +611,11 @@ export component Finestra inherits Window {
                 x: 0px;
                 width: fl-striscia.content-width;
                 height: fl-striscia.height;
+                // Vale il verso che si muove di più, e non si respinge mai: il Flickable che riceve un solo evento
+                // si tiene il resto del gesto e ne guarda solo la parte orizzontale.
                 scroll-event(e) => {
-                    if abs(e.delta-y / 1px) <= abs(e.delta-x / 1px) { return reject; }
-                    fl-striscia.content-x = clamp(fl-striscia.content-x + e.delta-y, fl-striscia.width - fl-striscia.content-width, 0px);
+                    root.porta-striscia(fl-striscia.content-x
+                        + (abs(e.delta-y / 1px) > abs(e.delta-x / 1px) ? e.delta-y : e.delta-x));
                     accept
                 }
                 HorizontalLayout {

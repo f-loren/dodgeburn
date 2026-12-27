@@ -40,6 +40,11 @@ export component Icona inherits Image {
     colorize: root.colore;
 }
 
+// Cambia a ogni foto messa in finestra: un trascinamento vale solo per quella su cui è cominciato.
+export global FotoInFinestra {
+    in property <int> numero;
+}
+
 export component Cursore inherits FocusScope {
     in property <Parametro> p;
     in property <bool> abilitato: true;
@@ -139,13 +144,21 @@ export component Cursore inherits FocusScope {
             height: parent.height - 18px;
             // non `changed pressed`: in un pannello che scorre un clic breve consegna «giù» e «su» insieme, e il
             // cambio non si vede
+            // la foto su cui è cominciata la presa
+            property <int> foto;
             pointer-event(e) => {
-                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                if e.button != PointerEventButton.left { return; }
+                if e.kind == PointerEventKind.down {
+                    self.foto = FotoInFinestra.numero;
                     root.focus();
+                    root.cambiato(root.da-x(self.mouse-x));
+                } else if e.kind == PointerEventKind.up && self.foto == FotoInFinestra.numero && self.mouse-x != self.pressed-x {
+                    // nei primi 100 ms un pannello che scorre trattiene il «giù» e i movimenti si perdono: al «su»
+                    // si legge dove è finito il puntatore (da fermo no, o il doppio clic non azzera più)
                     root.cambiato(root.da-x(self.mouse-x));
                 }
             }
-            moved => { if self.pressed { root.cambiato(root.da-x(self.mouse-x)); } }
+            moved => { if self.pressed && self.foto == FotoInFinestra.numero { root.cambiato(root.da-x(self.mouse-x)); } }
             double-clicked => { root.cambiato(root.p.predefinito); }
         }
     }
