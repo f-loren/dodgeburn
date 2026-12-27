@@ -187,17 +187,17 @@ fn analizza(testo: &str) -> Letto {
 
 /// Il nome di una copia di `file`: `<file>.<perche>-<data e ora UTC>`, mai quello di una copia che c'è già.
 fn nome_di_copia(file: &Path, perche: &str) -> PathBuf {
-    let base = format!(
-        "{}.{perche}-{}",
-        file.display(),
-        data_ora(SystemTime::now())
-    );
+    // il nome si allunga com'è, byte per byte: su Linux la cartella può non essere UTF-8
+    let mut base = file.as_os_str().to_owned();
+    base.push(format!(".{perche}-{}", data_ora(SystemTime::now())));
     let mut copia = PathBuf::from(&base);
     for n in 2.. {
         if !copia.exists() {
             break;
         }
-        copia = PathBuf::from(format!("{base}-{n}"));
+        let mut altro = base.clone();
+        altro.push(format!("-{n}"));
+        copia = PathBuf::from(altro);
     }
     copia
 }
@@ -215,6 +215,36 @@ fn tieni_copia(file: &Path, testo: &str) -> std::io::Result<PathBuf> {
     let mut f = File::create_new(&copia)?;
     if let Err(e) = f.write_all(testo.as_bytes()).and_then(|()| f.sync_all()) {
         let _ = fs::remove_file(&copia);
+        return Err(e);
+    }
+    Ok(copia)
+}
+
+/// L'ultimo passo di `salva_io`, con il temporaneo già sul disco: si mette al sicuro il file trovato (messo da parte
+/// se è `rotto`, una copia se la sua ricetta è `cambiata`: il suo testo) e il temporaneo prende il suo posto. Se il
+/// rename non riesce resta tutto com'era: nessuna copia in più e il file dov'era.
+fn sostituisci(
+    temp: &Path,
+    file: &Path,
+    cambiata: Option<&str>,
+    rotto: bool,
+) -> std::io::Result<Option<PathBuf>> {
+    let copia = if rotto {
+        Some(metti_da_parte(file).map_err(std::io::Error::other)?)
+    } else {
+        cambiata.map(|t| tieni_copia(file, t)).transpose()?
+    };
+    if let Err(e) = fs::rename(temp, file) {
+        if let Some(c) = &copia {
+            if rotto {
+                if !file.exists() {
+                    let _ = fs::rename(c, file);
+                }
+            } else if fs::read(file).ok() == fs::read(c).ok() {
+                // la copia si toglie solo se il file da cui viene è ancora lì, uguale
+                let _ = fs::remove_file(c);
+            }
+        }
         return Err(e);
     }
     Ok(copia)
@@ -302,7 +332,10 @@ pub fn salva(foto: &Path, ricetta: &Ricetta) -> Result<(), Errore> {
 /// l'avviso deve poter dire che cosa è successo.
 /// `partenza` è la ricetta che si sa nel file (letta aprendo la foto, o l'ultima scritta): se adesso ce n'è un'altra,
 /// diversa anche da quella da scrivere, prima se ne tiene una copia, e senza copia non si scrive. Restituisce la
-/// copia tenuta (di una ricetta cambiata o di un file illeggibile), se ce n'è una.
+/// copia tenuta (di una ricetta cambiata o di un file illeggibile), se ce n'è una. Se la scrittura non riesce non
+/// restano copie e il file resta dov'era.
+/// Il rifiuto di riscrivere una versione più nuova è `ErrorKind::Unsupported`, con un errore dentro (quelli del
+/// sistema operativo non ne hanno).
 pub fn salva_io(
     foto: &Path,
     ricetta: &Ricetta,
@@ -322,18 +355,22 @@ pub fn salva_io(
             .retain(|l| matches!(l.contenuto, Contenuto::Regolazione(_)));
         r
     };
-    let mut copia = None;
+    // che cosa fare del file trovato, quando quello nuovo è pronto
+    let (mut cambiata, mut rotto) = (None, false);
     let mut meta = match esistente {
         None => XmpMeta::new().map_err(Error::other)?,
         Some(testo) => match testo.as_deref().map(analizza) {
             Some(Letto::Blocco { versione, .. }) if versione > VERSIONE => {
-                return Err(Error::other(format!(
-                    "{} è di una versione più nuova di Dodgeburn: non lo riscrivo",
-                    file.display()
-                )));
+                return Err(Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "{} è di una versione più nuova di Dodgeburn: non lo riscrivo",
+                        file.display()
+                    ),
+                ));
             }
             Some(Letto::Illeggibile) | None => {
-                copia = Some(metti_da_parte(&file).map_err(Error::other)?);
+                rotto = true;
                 XmpMeta::new().map_err(Error::other)?
             }
             Some(letto) => {
@@ -342,7 +379,7 @@ pub fn salva_io(
                     && c_e != salvabile(p)
                     && c_e != salvabile(ricetta)
                 {
-                    copia = Some(tieni_copia(&file, testo)?);
+                    cambiata = Some(testo.to_owned());
                 }
                 testo.parse().map_err(Error::other)?
             }
@@ -378,13 +415,12 @@ pub fn salva_io(
         let mut f = File::create(&temp)?;
         f.write_all(testo.as_bytes())?;
         f.sync_all()?;
-        fs::rename(&temp, &file)
+        sostituisci(&temp, &file, cambiata.as_deref(), rotto)
     })();
-    if let Err(e) = scritto {
+    if scritto.is_err() {
         let _ = fs::remove_file(&temp);
-        return Err(e);
     }
-    Ok(copia)
+    scritto
 }
 
 #[cfg(test)]
@@ -842,5 +878,72 @@ mod prove {
         // il salvataggio dopo lo toglie
         salva(&foto, &ricetta()).unwrap();
         assert!(!rimasto.exists());
+    }
+
+    /// Fa fallire la scrittura del temporaneo accanto a `foto`: una cartella ne occupa il posto.
+    fn occupa_temporaneo(foto: &Path) {
+        fs::create_dir(nome_temporaneo(&percorso(foto))).unwrap();
+    }
+
+    fn quante(d: &Path, parola: &str) -> usize {
+        let voci = fs::read_dir(d).unwrap().flatten();
+        voci.filter(|v| v.file_name().to_string_lossy().contains(parola))
+            .count()
+    }
+
+    #[test]
+    fn una_scrittura_fallita_non_lascia_copie() {
+        let d = cartella("fallita");
+        let foto = d.join("IMG.NEF");
+        salva(&foto, &ricetta()).unwrap();
+        let prima = fs::read(percorso(&foto)).unwrap();
+        occupa_temporaneo(&foto);
+        let mut altra = ricetta();
+        altra.regolazioni.ombre = -3.0;
+        for _ in 0..3 {
+            assert!(salva_io(&foto, &altra, Some(&Ricetta::default())).is_err());
+        }
+        assert_eq!(quante(&d, ".precedente-"), 0);
+        assert_eq!(fs::read(percorso(&foto)).unwrap(), prima, "intatto");
+    }
+
+    #[test]
+    fn un_file_rotto_resta_al_suo_posto_se_quello_nuovo_non_si_scrive() {
+        let d = cartella("rotto-fallita");
+        let foto = d.join("IMG.NEF");
+        fs::write(percorso(&foto), "<x:xmpmeta").unwrap();
+        occupa_temporaneo(&foto);
+        assert!(salva_io(&foto, &ricetta(), None).is_err());
+        assert_eq!(fs::read(percorso(&foto)).unwrap(), b"<x:xmpmeta");
+        assert_eq!(quante(&d, ".illeggibile-"), 0);
+    }
+
+    /// Il rename finale che non riesce (qui: il temporaneo non c'è) non lascia copie e non sposta il file.
+    #[test]
+    fn se_il_rename_finale_non_riesce_tutto_torna_com_era() {
+        let d = cartella("rename");
+        let file = d.join("IMG.NEF.xmp");
+        fs::write(&file, "trovato").unwrap();
+        for (cambiata, rotto) in [(Some("trovato"), false), (None, true)] {
+            assert!(sostituisci(&d.join("manca.tmp"), &file, cambiata, rotto).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "trovato");
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "rotto: {rotto}");
+        }
+    }
+
+    /// Su Linux un nome di cartella può non essere UTF-8: la copia va creata lì, non in un nome ritoccato.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn la_copia_si_fa_anche_in_una_cartella_con_un_nome_non_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = cartella("latin1").join(std::ffi::OsStr::from_bytes(b"citt\xe0"));
+        fs::create_dir(&d).unwrap();
+        let foto = d.join("IMG.NEF");
+        salva(&foto, &ricetta()).unwrap();
+        let copia = salva_io(&foto, &Ricetta::default(), Some(&con_tutto()))
+            .unwrap()
+            .expect("la copia");
+        assert_eq!(copia.parent(), Some(d.as_path()));
+        assert!(copia.exists());
     }
 }
