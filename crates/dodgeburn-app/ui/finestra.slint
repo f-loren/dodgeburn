@@ -110,7 +110,17 @@ component Blocco inherits VerticalLayout {
     HorizontalLayout {
         height: 30px;
         spacing: 6px;
-        Icona { icona: root.freccia; width: 12px; height: 12px; colore: Tema.testo-3; y: (parent.height - self.height) / 2; }
+        Icona {
+            icona: root.freccia;
+            width: 12px;
+            height: 12px;
+            colore: Tema.testo-3;
+            y: (parent.height - self.height) / 2;
+            opacity: Tema.opacita-spento;
+            accessible-role: button;
+            accessible-label: "Comprimi " + root.titolo;
+            accessible-enabled: false;
+        }
         Text {
             text: root.titolo;
             color: Tema.testo;
@@ -123,6 +133,7 @@ component Blocco inherits VerticalLayout {
         if root.nome-azione != "": PulsanteIcona {
             icona: root.azione;
             nome: root.nome-azione;
+            abilitato: false;
             premuto => { root.azione-premuta(); }
         }
     }
@@ -207,6 +218,22 @@ export component Finestra inherits Window {
     in property <string> tempo: "1/250 s";
     in property <[Livello]> livelli;
     in property <[Fotogramma]> striscia;
+    // la foto della striscia da tenere in vista; -1 con i dati d'esempio
+    in property <int> foto-scelta: -1;
+    // nella striscia c'è altro oltre il bordo
+    private property <bool> altro-a-sinistra: fl-striscia.content-x < -0.5px;
+    private property <bool> altro-a-destra: fl-striscia.content-x > fl-striscia.width - fl-striscia.content-width + 0.5px;
+    changed foto-scelta => { root.mostra-scelta(); }
+    changed striscia => { root.mostra-scelta(); }
+    // Fa scorrere la striscia il minimo che serve a vedere per intero la scelta, fuori dalle sfumature.
+    function mostra-scelta() {
+        if root.foto-scelta < 0 { return; }
+        let sinistra = Tema.margine-striscia + root.foto-scelta * (Tema.miniatura-w + Tema.spazio-miniature);
+        let x = max(
+            min(fl-striscia.content-x, fl-striscia.width - Tema.sfumatura-striscia - sinistra - Tema.miniatura-w),
+            Tema.sfumatura-striscia - sinistra);
+        fl-striscia.content-x = clamp(x, fl-striscia.width - fl-striscia.content-width, 0px);
+    }
     in property <[Parametro]> bianco;
     in property <[Parametro]> luce;
     in property <[Parametro]> colore;
@@ -224,6 +251,8 @@ export component Finestra inherits Window {
     out property <length> scorrimento-regolazioni: fl.content-y;
     out property <length> corsa-regolazioni: fl.content-height - fl.height;
     callback apri-foto(/* indice nella striscia */ int);
+    // PagSu e PagGiù: la foto precedente (-1) o successiva (1)
+    callback sfoglia(int);
     callback modifica(/* blocco */ int, /* indice */ int, /* valore */ float);
     // Il dialogo di sistema per scegliere la cartella da aprire (anche Cmd/Ctrl+O).
     callback scegli-cartella();
@@ -248,7 +277,7 @@ export component Finestra inherits Window {
     // Barra media: via «Mostra originale», zoom e giunti. Stretta: anche i nomi degli strumenti. Il nome del
     // file e lo stato del salvataggio restano sempre (l'avviso «Modifiche non salvate» è fisso, SPEC §3.7).
     private property <bool> barra-media: root.l-barra < 780px;
-    private property <bool> barra-stretta: root.l-barra < 600px;
+    private property <bool> barra-stretta: root.l-barra < 616px;
 
     // dove cominciano la foto e lo strumento Ritaglia: sotto la barra, e sotto l'avviso se c'è
     private property <length> cima: 2 * Tema.distanza + Tema.altezza-barra + (root.avviso == "" ? 0px : fisso.height + Tema.distanza);
@@ -285,6 +314,8 @@ export component Finestra inherits Window {
             if e.text == Key.Tab { root.alterna = !root.alterna; return accept; }
             if e.text == Key.Escape && root.cassetto { root.cassetto-aperto = false; return accept; }
             if e.text == Key.Escape && root.strumento == 1 { Ritagliatore.scarta(); return accept; }
+            if e.text == Key.PageUp { root.sfoglia(-1); return accept; }
+            if e.text == Key.PageDown { root.sfoglia(1); return accept; }
             // Cmd su Mac, Ctrl altrove (Slint li chiama entrambi `control`)
             if e.modifiers.control && e.text.to-lowercase() == "o" { root.scegli-cartella(); return accept; }
             if e.modifiers.control && e.text.to-lowercase() == "z" {
@@ -337,6 +368,8 @@ export component Finestra inherits Window {
         height: parent.height - self.y - Tema.distanza;
         accessible-role: groupbox;
         accessible-label: "Livelli";
+        // nel cassetto i clic sul pannello non arrivano a quello che lo chiude, dietro
+        TouchArea { }
         VerticalLayout {
             padding-top: 10px;
             padding-bottom: 10px;
@@ -346,7 +379,7 @@ export component Finestra inherits Window {
                 padding-right: 8px;
                 Text { text: "Livelli"; font-weight: Tema.peso-titolo; color: Tema.testo; vertical-alignment: center; }
                 Rectangle { }
-                PulsanteIcona { icona: @image-url("../assets/icone/plus.svg"); nome: "Aggiungi livello"; }
+                PulsanteIcona { icona: @image-url("../assets/icone/plus.svg"); nome: "Aggiungi livello"; abilitato: false; }
             }
             VerticalLayout {
                 padding-left: 6px;
@@ -369,9 +402,8 @@ export component Finestra inherits Window {
                 padding-left: Tema.margine;
                 padding-right: Tema.margine;
                 spacing: 8px;
-                opacity: 0.42;
-                Text { text: "Fusione"; color: Tema.testo-2; width: 64px; vertical-alignment: center; }
-                MenuAComparsa { testo: root.fusione; nome: "Metodo di fusione"; freccia: root.i-freccia; y: (parent.height - self.height) / 2; }
+                Text { text: "Fusione"; color: Tema.testo-2; width: 64px; vertical-alignment: center; opacity: Tema.opacita-spento; }
+                MenuAComparsa { testo: root.fusione; nome: "Metodo di fusione"; freccia: root.i-freccia; abilitato: false; }
             }
             Rectangle {
                 height: opacita-cursore.height + 4px;
@@ -417,7 +449,7 @@ export component Finestra inherits Window {
         HorizontalLayout {
             padding-left: Tema.margine;
             padding-right: 8px;
-            spacing: 6px;
+            spacing: root.barra-stretta ? Tema.spazio-barra-stretta : Tema.spazio-barra;
             if root.width < 1100px && !root.alterna: PulsanteIcona {
                 icona: @image-url("../assets/icone/layers.svg");
                 nome: "Mostra i livelli";
@@ -444,7 +476,7 @@ export component Finestra inherits Window {
                 voci: [
                     { testo: "Regola", icona: root.i-regola },
                     { testo: "Ritaglia", icona: @image-url("../assets/icone/crop.svg") },
-                    { testo: "Ripara", icona: @image-url("../assets/icone/bandage.svg") },
+                    { testo: "Ripara", icona: @image-url("../assets/icone/bandage.svg"), spenta: true },
                 ];
                 scelta <=> root.strumento;
             }
@@ -452,11 +484,14 @@ export component Finestra inherits Window {
             PulsanteIcona { icona: @image-url("../assets/icone/undo-2.svg"); nome: "Annulla"; y: (parent.height - self.height) / 2; premuto => { root.annulla(); } }
             PulsanteIcona { icona: @image-url("../assets/icone/redo-2.svg"); nome: "Ripeti"; y: (parent.height - self.height) / 2; premuto => { root.ripeti(); } }
             if !root.barra-media: Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
-            if !root.barra-media: PulsanteIcona { icona: @image-url("../assets/icone/columns-2.svg"); nome: "Mostra originale"; y: (parent.height - self.height) / 2; }
-            if !root.barra-media: Rectangle {
+            if !root.barra-media: PulsanteIcona { icona: @image-url("../assets/icone/columns-2.svg"); nome: "Mostra originale"; abilitato: false; y: (parent.height - self.height) / 2; }
+            // con una foto vera lo zoom è vuoto: un numero finto non si mostra
+            if !root.barra-media && root.zoom != "": Rectangle {
                 width: 74px;
+                opacity: Tema.opacita-spento;
                 accessible-role: button;
                 accessible-label: "Zoom " + root.zoom;
+                accessible-enabled: false;
                 HorizontalLayout {
                     alignment: end;
                     spacing: 3px;
@@ -466,7 +501,7 @@ export component Finestra inherits Window {
                 }
             }
             if !root.barra-media: Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
-            Pulsante { testo: "Esporta…"; stile: 1; y: (parent.height - self.height) / 2; }
+            Pulsante { testo: "Esporta…"; stile: 1; abilitato: false; y: (parent.height - self.height) / 2; }
         }
     }
 
@@ -496,7 +531,7 @@ export component Finestra inherits Window {
                 padding-right: 8px;
                 Text { text: root.nome-livello; font-weight: Tema.peso-titolo; color: Tema.testo; vertical-alignment: center; overflow: elide; }
                 Rectangle { }
-                PulsanteIcona { icona: @image-url("../assets/icone/rotate-ccw.svg"); nome: "Ripristina le regolazioni di questo livello"; }
+                PulsanteIcona { icona: @image-url("../assets/icone/rotate-ccw.svg"); nome: "Ripristina le regolazioni di questo livello"; abilitato: false; }
             }
             Rectangle {
                 height: 82px;
@@ -533,7 +568,7 @@ export component Finestra inherits Window {
                         freccia: root.i-freccia;
                         azione: @image-url("../assets/icone/pipette.svg");
                         nome-azione: "Contagocce sul grigio";
-                        MenuAComparsa { testo: "Fotocamera"; nome: "Predefinito del bianco"; freccia: root.i-freccia; }
+                        MenuAComparsa { testo: "Fotocamera"; nome: "Predefinito del bianco"; freccia: root.i-freccia; abilitato: false; }
                         Rectangle { height: 2px; }
                         for p[i] in root.bianco: Cursore { p: p; cambiato(v) => { root.modifica(0, i, v); } }
                     }
@@ -562,46 +597,69 @@ export component Finestra inherits Window {
         clip: true;
         accessible-role: list;
         accessible-label: "Foto della cartella";
-        HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 12px;
-            spacing: 10px;
-            alignment: start;
-            for f[i] in root.striscia: Rectangle {
-                width: Tema.miniatura-w;
-                accessible-role: list-item;
-                accessible-label: f.nome + (f.modificata ? ", modificata" : "");
-                accessible-item-selectable: true;
-                accessible-item-selected: f.selezionata;
-                accessible-action-default => { root.apri-foto(i); }
-                Rectangle {
-                    y: (parent.height - self.height) / 2;
-                    height: Tema.miniatura-h;
-                    border-radius: Tema.r-miniatura;
-                    clip: true;
-                    Image { source: f.miniatura; image-fit: cover; width: 100%; height: 100%; }
-                    if f.modificata: Rectangle {
-                        x: parent.width - self.width - 5px;
-                        y: parent.height - self.height - 5px;
-                        width: 14px; height: 14px;
-                        border-radius: 7px;
-                        background: #00000099;
-                        Icona { icona: root.i-regola; width: 10px; height: 10px; colore: #ffffff; }
+        // Scorre con il trascinamento e, da sé, con lo scorrimento orizzontale; quello verticale (rotella, o due
+        // dita in su e in giù) lo ignorerebbe, e lo porta di lato l'area qui dentro.
+        fl-striscia := Flickable {
+            content-width: max(self.width,
+                2 * Tema.margine-striscia + root.striscia.length * (Tema.miniatura-w + Tema.spazio-miniature) - Tema.spazio-miniature);
+            content-height: self.height;
+            changed width => { root.mostra-scelta(); }
+            TouchArea {
+                x: 0px;
+                width: fl-striscia.content-width;
+                height: fl-striscia.height;
+                scroll-event(e) => {
+                    if abs(e.delta-y / 1px) <= abs(e.delta-x / 1px) { return reject; }
+                    fl-striscia.content-x = clamp(fl-striscia.content-x + e.delta-y, fl-striscia.width - fl-striscia.content-width, 0px);
+                    accept
+                }
+                HorizontalLayout {
+                    padding-left: Tema.margine-striscia;
+                    padding-right: Tema.margine-striscia;
+                    spacing: Tema.spazio-miniature;
+                    alignment: start;
+                    for f[i] in root.striscia: Rectangle {
+                        width: Tema.miniatura-w;
+                        accessible-role: list-item;
+                        accessible-label: f.nome + (f.modificata ? ", modificata" : "");
+                        accessible-item-selectable: true;
+                        accessible-item-selected: f.selezionata;
+                        accessible-action-default => { root.apri-foto(i); }
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            height: Tema.miniatura-h;
+                            border-radius: Tema.r-miniatura;
+                            clip: true;
+                            Image { source: f.miniatura; image-fit: cover; width: 100%; height: 100%; }
+                            if f.modificata: Rectangle {
+                                x: parent.width - self.width - 5px;
+                                y: parent.height - self.height - 5px;
+                                width: 14px; height: 14px;
+                                border-radius: 7px;
+                                background: #00000099;
+                                Icona { icona: root.i-regola; width: 10px; height: 10px; colore: #ffffff; }
+                            }
+                        }
+                        if f.selezionata: Rectangle {
+                            y: (parent.height - Tema.miniatura-h) / 2;
+                            x: -2px; width: parent.width + 4px; height: Tema.miniatura-h + 4px;
+                            border-radius: Tema.r-miniatura + 2px;
+                            border-width: 3px;
+                            border-color: Tema.accento-linea;
+                        }
+                        TouchArea { clicked => { root.apri-foto(i); } }
                     }
                 }
-                if f.selezionata: Rectangle {
-                    y: (parent.height - Tema.miniatura-h) / 2;
-                    x: -2px; width: parent.width + 4px; height: Tema.miniatura-h + 4px;
-                    border-radius: Tema.r-miniatura + 2px;
-                    border-width: 3px;
-                    border-color: Tema.accento-linea;
-                }
-                TouchArea { clicked => { root.apri-foto(i); } }
             }
         }
-        Rectangle {
+        if root.altro-a-sinistra: sfumatura-sinistra := Rectangle {
+            x: 0px;
+            width: Tema.sfumatura-striscia;
+            background: @linear-gradient(90deg, Tema.vetro-pieno 0%, Tema.vetro-pieno.transparentize(1) 100%);
+        }
+        if root.altro-a-destra: sfumatura-destra := Rectangle {
             x: parent.width - self.width;
-            width: 56px;
+            width: Tema.sfumatura-striscia;
             background: @linear-gradient(90deg, Tema.vetro-pieno.transparentize(1) 0%, Tema.vetro-pieno 100%);
         }
     }

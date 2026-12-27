@@ -21,6 +21,10 @@ export global Tema {
     out property <color> avviso: #ffb020;
     out property <color> ombra: rgba(0, 0, 0, 0.45);
     out property <color> tacca: rgba(255, 255, 255, 0.4);
+    // il filo scuro intorno all'indice del cursore, per vederlo sulle tracce chiare
+    out property <color> filo-indice: rgba(0, 0, 0, 0.6);
+    // l'opacità di un comando spento
+    out property <float> opacita-spento: 0.42;
     out property <color> traccia-bordo: rgba(255, 255, 255, 0.14);
     // ritaglio: velo fuori dal riquadro, filo del riquadro, griglia dei terzi
     out property <color> velo-ritaglio: rgba(8, 8, 8, 0.72);
@@ -58,4 +62,11 @@ export global Tema {
     out property <length> altezza-striscia: 80px;
     out property <length> miniatura-w: 90px;
     out property <length> miniatura-h: 60px;
+    // striscia: spazio ai due capi, spazio fra le miniature, sfumatura dove c'è altro
+    out property <length> margine-striscia: 12px;
+    out property <length> spazio-miniature: 10px;
+    out property <length> sfumatura-striscia: 56px;
+    // barra in alto: spazio fra gli elementi, e quello della barra stretta (a 800 px deve starci tutto)
+    out property <length> spazio-barra: 6px;
+    out property <length> spazio-barra-stretta: 4px;
 }

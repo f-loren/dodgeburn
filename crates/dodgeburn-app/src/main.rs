@@ -1,7 +1,8 @@
 //! Finestra di Dodgeburn. Schermata 01 (Regola).
 //! Solo per le catture: `--avviso testo` e `--conferma testo` mostrano l'avviso fisso e la conferma di chiusura.
 //! `dodgeburn-app [cartella|foto] [--imposta Nome=valore,...] [--cattura file.png] [--dimensione LxA] [--cassetto]`: con una cartella (o una
-//! foto, che apre la sua cartella) la striscia mostra le foto e si può passare dall'una all'altra; i cursori
+//! foto, che apre la sua cartella) la striscia mostra le foto e si può passare dall'una all'altra (un clic, o PagSu e
+//! PagGiù); i cursori
 //! partono dalla ricetta nel file XMP accanto (o dai valori di partenza), la foto si sviluppa sulla GPU a ogni
 //! modifica e la ricetta si salva nell'XMP due secondi dopo. Senza argomenti la schermata resta quella
 //! d'esempio. Dal dialogo di sistema (pulsante nel pannello Livelli, Cmd/Ctrl+O) si apre un'altra cartella.
@@ -260,6 +261,8 @@ impl Sessione {
         let dentro = s.clone();
         ui.on_apri_foto(move |i| dentro.apri_indice(i as usize));
         let dentro = s.clone();
+        ui.on_sfoglia(move |passo| dentro.sfoglia(passo));
+        let dentro = s.clone();
         ui.on_scegli_cartella(move || dentro.scegli_cartella());
         let dentro = s.clone();
         ui.on_annulla(move || dentro.annulla());
@@ -342,13 +345,26 @@ impl Sessione {
         let centro = a.sviluppo.centro();
         self.metti_cursori(centro, &a.iniziale.regolazioni, true);
         let Some(ui) = self.ui.upgrade() else { return };
-        ui.set_nome_file(
-            a.percorso
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-                .into(),
-        );
+        let nome: slint::SharedString = a
+            .percorso
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .into();
+        ui.set_nome_file(nome.clone());
+        // Di una foto vera c'è solo la base: i livelli d'esempio restano alla schermata senza foto, quelli letti
+        // accanto non si mostrano ancora. La miniatura è quella della striscia (`miniatura_arrivata`).
+        let miniatura = ui.get_striscia().row_data(self.corrente.borrow().indice);
+        let base = Livello {
+            nome: "Sviluppo".into(),
+            sotto: nome,
+            tipo: 2,
+            selezionato: true,
+            miniatura: miniatura.map(|f| f.miniatura).unwrap_or_default(),
+            ..Default::default()
+        };
+        ui.set_livelli(Rc::new(VecModel::from(vec![base])).into());
+        ui.set_zoom(Default::default()); // non c'è ancora uno zoom: un numero sarebbe falso
         self.avviso_file.set(avviso);
         let s = &a.scatto;
         ui.set_iso(s.etichetta_iso().unwrap_or_default().into());
@@ -432,6 +448,7 @@ impl Sessione {
                 m.set_row_data(i, f);
             }
         }
+        ui.set_foto_scelta(corrente as i32);
     }
 
     fn mostra(&self) {
@@ -769,6 +786,13 @@ impl Sessione {
         self.registra(None);
     }
 
+    /// PagSu e PagGiù: la foto accanto a quella voluta (se se ne sta aprendo una) o a quella in finestra.
+    fn sfoglia(self: &Rc<Self>, passo: i32) {
+        let ultima = self.raccolta.borrow().foto.len().saturating_sub(1);
+        let da = self.voluta.get().unwrap_or(self.corrente.borrow().indice);
+        self.apri_indice(da.saturating_add_signed(passo as isize).min(ultima));
+    }
+
     /// Il clic su una miniatura. La decodifica va su un thread e la finestra resta viva; se ne fa una sola alla volta
     /// e si ricorda solo l'ultima richiesta (`voluta`). Un clic sulla foto corrente annulla la richiesta.
     fn apri_indice(self: &Rc<Self>, i: usize) {
@@ -1053,10 +1077,8 @@ fn carica_miniature(
                     if ferma.load(Ordering::Relaxed) {
                         return; // la striscia ora è di un'altra cartella
                     }
-                    let m = ui.get_striscia();
-                    if let (Some(buf), Some(mut f)) = (buf, m.row_data(i)) {
-                        f.miniatura = slint::Image::from_rgb8(buf);
-                        m.set_row_data(i, f);
+                    if let Some(buf) = buf {
+                        miniatura_arrivata(&ui, i, slint::Image::from_rgb8(buf));
                     }
                     fatte.fetch_add(1, Ordering::Relaxed);
                 })
@@ -1066,6 +1088,21 @@ fn carica_miniature(
             }
         }
     });
+}
+
+/// La miniatura della foto `i` entra nella striscia; se è la foto in finestra è anche quella del livello di base.
+fn miniatura_arrivata(ui: &Finestra, i: usize, miniatura: slint::Image) {
+    let m = ui.get_striscia();
+    let Some(mut f) = m.row_data(i) else { return };
+    if f.selezionata {
+        let livelli = ui.get_livelli();
+        if let Some(mut base) = livelli.row_data(0) {
+            base.miniatura = miniatura.clone();
+            livelli.set_row_data(0, base);
+        }
+    }
+    f.miniatura = miniatura;
+    m.set_row_data(i, f);
 }
 
 /// Il lavoratore che porta ogni foto sviluppata nella finestra (sul thread della finestra).
@@ -1935,21 +1972,39 @@ mod prove {
         let ui = nuova();
         ui.set_stato_salvataggio("Modifiche non salvate".into());
         for larghezza in [
-            800.0, 900.0, 967.0, 968.0, 1000.0, 1099.0, 1100.0, 1255.0, 1256.0, 1440.0,
+            800.0, 900.0, 927.0, 928.0, 935.0, 936.0, 943.0, 944.0, 967.0, 968.0, 1000.0, 1099.0,
+            1100.0, 1215.0, 1216.0, 1231.0, 1232.0, 1255.0, 1256.0, 1395.0, 1396.0, 1440.0,
         ] {
             ui.window()
                 .set_size(slint::LogicalSize::new(larghezza, 760.0));
             let barra = cursore_gruppo(&ui, "Barra degli strumenti");
             let (bx, bl) = (barra.absolute_position().x, barra.size().width);
+            let mut visti = 0;
+            for nome in [
+                "Mostra i livelli",
+                "DSC_4127.NEF",
+                "Modifiche non salvate",
+                "Regola",
+                "Ritaglia",
+                "Ripara",
+                "Annulla",
+                "Ripeti",
+                "Mostra originale",
+                "Zoom 52%",
+                "Esporta…",
+            ] {
+                for e in ElementHandle::find_by_accessible_label(&ui, nome) {
+                    let (x, l) = (e.absolute_position().x, e.size().width);
+                    visti += 1;
+                    assert!(
+                        x >= bx + 8.0 && x + l <= bx + bl - 8.0 + 0.5,
+                        "a {larghezza} px «{nome}» esce dalla barra: {x}+{l} contro {bx}+{bl}"
+                    );
+                }
+            }
+            assert!(visti >= 8, "a {larghezza} px si vedono {visti} elementi");
             for nome in ["Modifiche non salvate", "Esporta…"] {
-                let e = ElementHandle::find_by_accessible_label(&ui, nome)
-                    .next()
-                    .unwrap_or_else(|| panic!("a {larghezza} px manca «{nome}»"));
-                let (x, l) = (e.absolute_position().x, e.size().width);
-                assert!(
-                    x >= bx && x + l <= bx + bl + 0.5,
-                    "a {larghezza} px «{nome}» esce dalla barra: {x}+{l} contro {bx}+{bl}"
-                );
+                cursore(&ui, nome);
             }
         }
     }
@@ -3071,5 +3126,385 @@ mod prove {
         imposta(&ui, &s.modelli, "Esposizione", 1.0);
         scrivi_subito(&s, &d.join("a.jpg"));
         assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+    }
+
+    /// `n` copie di una foto piccola d'esempio, «00.jpg», «01.jpg»…: la prima che si apre è `apri`.
+    fn tante_foto(nome: &str, n: usize, apri: usize) -> (Finestra, Rc<Sessione>) {
+        let d = std::env::temp_dir().join(format!("dodgeburn-app-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..n {
+            std::fs::copy(dati::demo("s177.jpg"), d.join(format!("{i:02}.jpg"))).unwrap();
+        }
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let elenco = cartella::apri(&d.join(format!("{apri:02}.jpg"))).unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta =
+            apri_foto(elenco.foto[elenco.corrente].clone(), motore.clone(), false).unwrap();
+        let s = Sessione::nuova(&ui, Some(aperta), Some(elenco), Some(motore), false);
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        ui.show().unwrap();
+        gira();
+        (ui, s)
+    }
+
+    /// Dove sta la casella della foto `i`: (sinistra, destra, centro in altezza). Le caselle fuori dalla striscia
+    /// non si trovano.
+    fn casella(ui: &Finestra, i: usize) -> (f32, f32, f32) {
+        // il nome del file sta anche nella barra: la casella è quella larga quanto una miniatura
+        let e = ElementHandle::find_by_accessible_label(ui, &format!("{i:02}.jpg"))
+            .find(|e| e.size().width == 90.0)
+            .unwrap_or_else(|| panic!("la casella {i} non è in vista"));
+        let (p, d) = (e.absolute_position(), e.size());
+        (p.x, p.x + d.width, p.y + d.height / 2.0)
+    }
+
+    fn estremi_striscia(ui: &Finestra) -> (f32, f32) {
+        let e = cursore(ui, "Foto della cartella");
+        (
+            e.absolute_position().x,
+            e.absolute_position().x + e.size().width,
+        )
+    }
+
+    /// Le sfumature presenti ai bordi della striscia: (a sinistra, a destra).
+    fn sfumature(ui: &Finestra) -> (bool, bool) {
+        let c = |id: &str| ElementHandle::find_by_element_id(ui, id).next().is_some();
+        (
+            c("Finestra::sfumatura-sinistra"),
+            c("Finestra::sfumatura-destra"),
+        )
+    }
+
+    fn rotella(ui: &Finestra, dove: (f32, f32), dx: f32, dy: f32) {
+        use slint::platform::WindowEvent;
+        let position = slint::LogicalPosition::new(dove.0, dove.1);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: dx,
+            delta_y: dy,
+        });
+        // lo scorrimento della rotella è una breve animazione
+        for _ in 0..20 {
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// Preme in `da`, aspetta `ms` e rilascia lì.
+    fn clic_lungo(ui: &Finestra, da: (f32, f32), ms: u64) {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let position = slint::LogicalPosition::new(da.0, da.1);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(ms));
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(1));
+    }
+
+    #[test]
+    fn la_striscia_tiene_in_vista_la_foto_scelta() {
+        let (ui, s) = tante_foto("vista", 16, 13);
+        let intera = |i: usize| {
+            let (sx, dx) = estremi_striscia(&ui);
+            let (a, b, _) = casella(&ui, i);
+            // con l'anello di selezione, 2 px per lato
+            assert!(
+                a - 2.0 >= sx && b + 2.0 <= dx,
+                "la foto {i} ({a}..{b}) non sta intera nella striscia ({sx}..{dx})"
+            );
+        };
+        intera(13);
+        assert_eq!(sfumature(&ui), (true, true));
+        vai(&ui, &s, 0);
+        intera(0);
+        assert_eq!(sfumature(&ui), (false, true), "all'inizio");
+        vai(&ui, &s, 15);
+        intera(15);
+        assert_eq!(sfumature(&ui), (true, false), "in fondo");
+        // stringendo la finestra la scelta resta in vista
+        ui.window().set_size(slint::LogicalSize::new(800.0, 700.0));
+        gira();
+        intera(15);
+        vai(&ui, &s, 8);
+        intera(8);
+        // un'altra cartella, con poche foto: si riparte dall'inizio, senza sfumature
+        let altra = cartella_di_prova("vista-poche", &["x.jpg", "y.jpg"]);
+        s.apri_cartella(altra);
+        attendi_cartella(&s);
+        gira();
+        assert_eq!(sfumature(&ui), (false, false));
+        let (sx, _) = estremi_striscia(&ui);
+        let x = cursore(&ui, "y.jpg").absolute_position().x;
+        assert!(x > sx, "la seconda casella è in vista: {x}");
+    }
+
+    #[test]
+    fn la_striscia_scorre_con_rotella_trackpad_e_trascinamento() {
+        let (ui, s) = tante_foto("scorre", 16, 0);
+        let (sx, dx) = estremi_striscia(&ui);
+        let y = casella(&ui, 0).2;
+        let mezzo = ((sx + dx) / 2.0, y);
+        let prima = casella(&ui, 0).0;
+        let x0 = casella(&ui, 5).0;
+
+        rotella(&ui, mezzo, 0.0, -300.0);
+        let x1 = casella(&ui, 5).0;
+        assert!(
+            (x0 - x1 - 300.0).abs() < 1.0,
+            "rotella verticale: {x0} {x1}"
+        );
+        rotella(&ui, mezzo, -100.0, 0.0);
+        let x2 = casella(&ui, 5).0;
+        assert!(x2 < x1 - 50.0, "scorrimento orizzontale: {x1} {x2}");
+        // non si va oltre i due capi
+        rotella(&ui, mezzo, 0.0, -10000.0);
+        let (_, fine, _) = casella(&ui, 15);
+        assert!(
+            (dx - fine - 12.0).abs() < 1.0,
+            "in fondo: {fine} contro {dx}"
+        );
+        rotella(&ui, mezzo, 0.0, 10000.0);
+        assert!((casella(&ui, 0).0 - prima).abs() < 1.0, "in cima");
+
+        // il trascinamento scorre e non apre la foto da cui si è partiti
+        let (a, _, _) = casella(&ui, 5);
+        trascina_puntatore(&ui, (a + 45.0, y), (a + 45.0 - 200.0, y));
+        for _ in 0..30 {
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        }
+        assert!(casella(&ui, 5).0 < a - 100.0, "trascinamento");
+        assert!(s.in_arrivo.borrow().is_none(), "nessuna foto aperta");
+        assert_eq!(ui.get_nome_file(), "00.jpg");
+    }
+
+    #[test]
+    fn un_clic_breve_su_una_miniatura_apre_la_foto() {
+        let (ui, s) = tante_foto("breve", 12, 0);
+        for (i, ms) in [(1, 0), (2, 50), (3, 90), (4, 150)] {
+            let (a, _, y) = casella(&ui, i);
+            clic_lungo(&ui, (a + 45.0, y), ms);
+            attendi(&s);
+            gira();
+            assert_eq!(ui.get_nome_file(), format!("{i:02}.jpg"), "clic di {ms} ms");
+        }
+    }
+
+    #[test]
+    fn pagsu_e_paggiu_aprono_la_foto_precedente_e_successiva() {
+        use slint::platform::Key;
+        let (ui, s) = tante_foto("pagine", 4, 0);
+        let premi_e_attendi = |tasto| {
+            premi(&ui, tasto);
+            attendi(&s);
+            gira();
+            ui.get_nome_file().to_string()
+        };
+        assert_eq!(premi_e_attendi(Key::PageDown), "01.jpg");
+        assert_eq!(premi_e_attendi(Key::PageUp), "00.jpg");
+        assert_eq!(premi_e_attendi(Key::PageUp), "00.jpg", "al primo capo");
+        // due volte di fila: si parte da quella che si sta aprendo
+        premi(&ui, Key::PageDown);
+        premi(&ui, Key::PageDown);
+        attendi(&s);
+        assert_eq!(ui.get_nome_file(), "02.jpg");
+        premi(&ui, Key::PageDown);
+        premi(&ui, Key::PageDown);
+        premi(&ui, Key::PageDown);
+        attendi(&s);
+        assert_eq!(ui.get_nome_file(), "03.jpg", "all'ultimo capo");
+        // con un cursore a fuoco: il clic sulla sua traccia glielo dà
+        let e = cursore(&ui, "Esposizione");
+        let p = e.absolute_position();
+        clic_lungo(&ui, (p.x + e.size().width / 2.0, p.y + 28.0), 150);
+        assert_eq!(premi_e_attendi(Key::PageUp), "02.jpg", "cursore a fuoco");
+        // con il riquadro di Ritaglia a fuoco
+        ui.set_strumento(1);
+        s.strumento_scelto(1);
+        gira();
+        let (x, y, w, h) = riquadro(&ui);
+        clic_lungo(&ui, (x + w / 2.0, y + h / 2.0), 10);
+        assert_eq!(premi_e_attendi(Key::PageUp), "01.jpg", "riquadro a fuoco");
+        assert_eq!(premi_e_attendi(Key::PageUp), "00.jpg", "e di nuovo");
+    }
+
+    #[test]
+    fn con_una_foto_vera_resta_solo_il_livello_di_base() {
+        let (ui, s) = tante_foto("base", 3, 0);
+        let livelli = || {
+            ui.get_livelli()
+                .iter()
+                .map(|l| {
+                    (
+                        l.nome.to_string(),
+                        l.sotto.to_string(),
+                        l.tipo,
+                        l.selezionato,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let base = |file: &str| vec![("Sviluppo".to_string(), file.to_string(), 2, true)];
+        assert_eq!(livelli(), base("00.jpg"));
+        vai(&ui, &s, 1);
+        assert_eq!(livelli(), base("01.jpg"));
+        // la miniatura arriva dopo: è quella della foto in finestra, non di un'altra
+        let lato = || ui.get_livelli().row_data(0).unwrap().miniatura.size().width;
+        let prova =
+            |l| slint::Image::from_rgb8(slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(l, l));
+        miniatura_arrivata(&ui, 2, prova(3));
+        assert_eq!(lato(), 0);
+        miniatura_arrivata(&ui, 1, prova(5));
+        assert_eq!(lato(), 5);
+        // e tornando su una foto con la miniatura già fatta c'è subito
+        vai(&ui, &s, 2);
+        assert_eq!(lato(), 3);
+    }
+
+    #[test]
+    fn i_comandi_senza_funzione_sono_spenti() {
+        let ui = nuova();
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        gira();
+        for nome in [
+            "Aggiungi livello",
+            "Ripara",
+            "Mostra originale",
+            "Esporta…",
+            "Ripristina le regolazioni di questo livello",
+            "Contagocce sul grigio",
+            "Predefinito del bianco",
+            "Metodo di fusione",
+            "Zoom 52%",
+            "Comprimi Bilanciamento del bianco",
+            "Comprimi Luce",
+            "Comprimi Colore",
+        ] {
+            assert_eq!(
+                cursore(&ui, nome).accessible_enabled(),
+                Some(false),
+                "{nome}"
+            );
+        }
+        for nome in ["Apri una cartella…", "Regola", "Ritaglia", "Annulla"] {
+            assert_ne!(
+                cursore(&ui, nome).accessible_enabled(),
+                Some(false),
+                "{nome}"
+            );
+        }
+        let ripara = cursore(&ui, "Ripara");
+        let (p, d) = (ripara.absolute_position(), ripara.size());
+        clic_lungo(&ui, (p.x + d.width / 2.0, p.y + d.height / 2.0), 10);
+        ripara.invoke_accessible_default_action();
+        assert_eq!(ui.get_strumento(), 0, "Ripara non si sceglie");
+        // nel cassetto il clic su «+» non arriva a ciò che sta sotto
+        ui.window().set_size(slint::LogicalSize::new(1000.0, 760.0));
+        ui.set_cassetto_aperto(true);
+        for _ in 0..4 {
+            gira();
+        }
+        let piu = cursore(&ui, "Aggiungi livello");
+        let (p, d) = (piu.absolute_position(), piu.size());
+        clic_lungo(&ui, (p.x + d.width / 2.0, p.y + d.height / 2.0), 10);
+        assert!(ui.get_cassetto_aperto(), "il cassetto resta aperto");
+    }
+
+    #[test]
+    fn con_una_foto_vera_lo_zoom_non_si_mostra() {
+        let (ui, _s) = tante_foto("zoom", 2, 0);
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, "Zoom 52%")
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn i_menu_a_comparsa_sono_alti_una_riga() {
+        let (ui, _s) = con_ritaglio();
+        for nome in ["Metodo di fusione", "Predefinito del bianco", "Rapporto"] {
+            assert_eq!(cursore(&ui, nome).size().height, 28.0, "{nome}");
+        }
+    }
+
+    #[test]
+    fn un_clic_breve_sulla_traccia_vale_anche_se_il_pannello_scorre() {
+        let ui = nuova();
+        for altezza in [760.0, 900.0] {
+            ui.window()
+                .set_size(slint::LogicalSize::new(1440.0, altezza));
+            gira();
+            assert_eq!(
+                ui.get_corsa_regolazioni() > 0.0,
+                altezza == 760.0,
+                "a {altezza} px"
+            );
+            let valore = || cursore(&ui, "Esposizione").accessible_value().unwrap();
+            let e = cursore(&ui, "Esposizione");
+            let (p, d) = (e.absolute_position(), e.size());
+            let traccia = |parte: f32| (p.x + d.width * parte, p.y + 28.0);
+            for (ms, parte, atteso) in [
+                (0, 0.6, "+1,00"),
+                (50, 0.7, "+2,00"),
+                (90, 0.8, "+3,00"),
+                (150, 0.9, "+4,00"),
+            ] {
+                // ben oltre l'intervallo del doppio clic
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+                clic_lungo(&ui, traccia(parte), ms);
+                assert_eq!(valore(), atteso, "clic di {ms} ms a {altezza} px");
+            }
+            // doppio clic: torna al valore di partenza
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+            clic_lungo(&ui, traccia(0.8), 40);
+            clic_lungo(&ui, traccia(0.8), 40);
+            assert_eq!(valore(), "0", "doppio clic a {altezza} px");
+            // trascinamento orizzontale, dopo un momento fermi
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let button = PointerEventButton::Left;
+            let pos = |q: (f32, f32)| slint::LogicalPosition::new(q.0, q.1);
+            let w = ui.window();
+            w.dispatch_event(WindowEvent::PointerMoved {
+                position: pos(traccia(0.5)),
+            });
+            w.dispatch_event(WindowEvent::PointerPressed {
+                position: pos(traccia(0.5)),
+                button,
+            });
+            gira();
+            w.dispatch_event(WindowEvent::PointerMoved {
+                position: pos(traccia(0.9)),
+            });
+            w.dispatch_event(WindowEvent::PointerReleased {
+                position: pos(traccia(0.9)),
+                button,
+            });
+            assert_eq!(valore(), "+4,00", "trascinamento a {altezza} px");
+            // trascinamento verticale dalla traccia: scorre il pannello e il valore resta
+            if altezza == 760.0 {
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+                let (x, y) = traccia(0.2);
+                trascina_puntatore(&ui, (x, y), (x, y - 60.0));
+                for _ in 0..30 {
+                    gira();
+                }
+                // a 760 px la corsa è di pochi pixel: si arriva in fondo
+                let (scorso, corsa) =
+                    (ui.get_scorrimento_regolazioni(), ui.get_corsa_regolazioni());
+                assert!(
+                    (scorso + corsa).abs() < 1.0,
+                    "non scorre: {scorso} su {corsa}"
+                );
+                assert_eq!(valore(), "+4,00", "scorrendo il valore non cambia");
+            }
+        }
     }
 }
