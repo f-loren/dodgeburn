@@ -329,7 +329,12 @@ export component Finestra inherits Window {
         }
         key-pressed(e) => {
             if root.esporta-aperto { return reject; }
-            if e.text == Key.Tab { root.alterna = !root.alterna; return accept; }
+            if e.text == Key.Tab {
+                // il pannello nascosto si porterebbe via il fuoco, e con lui il Tab dopo; Ritaglia resta in scena
+                if !ritaglio.a-fuoco { radice.focus(); }
+                root.alterna = !root.alterna;
+                return accept;
+            }
             if e.text == Key.Escape && root.cassetto { root.cassetto-aperto = false; return accept; }
             if e.text == Key.Escape && root.strumento == 1 { Ritagliatore.scarta(); return accept; }
             if e.text == Key.PageUp { root.sfoglia(-1); return accept; }
@@ -358,7 +363,7 @@ export component Finestra inherits Window {
     }
 
     // Ritaglia: al posto della foto, la foto girata sotto il riquadro, con la sua barra di contesto e l'angolo
-    SchermataRitaglio {
+    ritaglio := SchermataRitaglio {
         visible: root.strumento == 1;
         x: root.sinistra;
         y: root.cima;
