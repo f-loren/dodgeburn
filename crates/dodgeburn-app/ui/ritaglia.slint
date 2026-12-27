@@ -41,6 +41,7 @@ component Riquadro inherits Rectangle {
     in property <image> foto;
     // griglia fitta (mentre si raddrizza)
     in property <bool> fitta: false;
+    out property <bool> a-fuoco: fs.has-focus;
     callback fine();
     clip: true;
 
@@ -190,7 +191,10 @@ export component SchermataRitaglio inherits Rectangle {
     // misure (16 px), un respiro (4 px), pannello dell'angolo (64 px) e uno spazio sopra (8 px)
     private property <length> sotto: 16px + 4px + 64px + Tema.distanza;
 
-    Riquadro {
+    // vero se la tastiera è sul riquadro o sull'angolo
+    out property <bool> a-fuoco: riquadro.a-fuoco || angolo.has-focus;
+
+    riquadro := Riquadro {
         x: 0px;
         y: root.sopra;
         width: parent.width;
