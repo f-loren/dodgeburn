@@ -1,6 +1,7 @@
 import { Tema } from "tema.slint";
 import { Voce, Parametro, Vetro, Icona, Cursore, Pulsante, PulsanteIcona, Segmenti, MenuAComparsa } from "componenti.slint";
 import { SchermataRitaglio, Ritagliatore } from "ritaglia.slint";
+import { Avviso, Conferma } from "avvisi.slint";
 import "../assets/fonts/Inter-Regular.ttf";
 import "../assets/fonts/Inter-Medium.ttf";
 import "../assets/fonts/Inter-SemiBold.ttf";
@@ -186,6 +187,11 @@ export component Finestra inherits Window {
     in property <string> curva-l;
     in property <string> nome-file: "DSC_4127.NEF";
     in property <string> stato-salvataggio: "Modifiche salvate";
+    // l'avviso fisso sotto la barra, finché dura la causa; vuoto se non c'è
+    in property <string> avviso;
+    // il testo della conferma di chiusura; vuoto se non si sta chiedendo
+    in-out property <string> conferma;
+    callback chiudi-senza-salvare();
     in property <string> zoom: "52%";
     in property <string> cartella: "Lago, settembre 2026";
     in property <string> cartella-dettaglio: "16 foto, Nikon D610";
@@ -234,6 +240,9 @@ export component Finestra inherits Window {
     private property <bool> barra-media: root.l-barra < 780px;
     private property <bool> barra-stretta: root.l-barra < 600px;
 
+    // dove cominciano la foto e lo strumento Ritaglia: sotto la barra, e sotto l'avviso se c'è
+    private property <length> cima: 2 * Tema.distanza + Tema.altezza-barra + (root.avviso == "" ? 0px : fisso.height + Tema.distanza);
+
     // Allargando la finestra il cassetto non resta «aperto» per quando la si stringe di nuovo.
     changed width => { if root.width >= 1100px { root.cassetto-aperto = false; } }
 
@@ -248,9 +257,16 @@ export component Finestra inherits Window {
         width: 100%;
         height: 100%;
         init => { self.focus(); }
+        // La conferma è un foglio: nessun tasto arriva a ciò che sta sotto. Esc e Invio sono «Annulla».
+        capture-key-pressed(e) => {
+            if root.conferma == "" { return reject; }
+            if e.text == Key.Escape || e.text == Key.Return { root.conferma = ""; }
+            accept
+        }
         key-pressed(e) => {
             if e.text == Key.Tab { root.alterna = !root.alterna; return accept; }
             if e.text == Key.Escape && root.cassetto { root.cassetto-aperto = false; return accept; }
+            if e.text == Key.Escape && root.strumento == 1 { Ritagliatore.scarta(); return accept; }
             // Cmd su Mac, Ctrl altrove (Slint li chiama entrambi `control`)
             if e.modifiers.control && e.text.to-lowercase() == "o" { root.scegli-cartella(); return accept; }
             if e.modifiers.control && e.text.to-lowercase() == "z" {
@@ -265,7 +281,7 @@ export component Finestra inherits Window {
     Image {
         visible: root.strumento != 1;
         x: root.sinistra;
-        y: 2 * Tema.distanza + Tema.altezza-barra;
+        y: root.cima;
         width: root.l-barra;
         height: parent.height - self.y - 2 * Tema.distanza - Tema.altezza-striscia;
         source: root.foto;
@@ -278,7 +294,7 @@ export component Finestra inherits Window {
     SchermataRitaglio {
         visible: root.strumento == 1;
         x: root.sinistra;
-        y: 2 * Tema.distanza + Tema.altezza-barra;
+        y: root.cima;
         width: root.l-barra;
         height: parent.height - self.y - 2 * Tema.distanza - Tema.altezza-striscia;
         foto: root.foto;
@@ -396,7 +412,12 @@ export component Finestra inherits Window {
                 min-width: 124px;
                 alignment: center;
                 Text { text: root.nome-file; font-weight: Tema.peso-titolo; color: Tema.testo; overflow: elide; }
-                Text { text: root.stato-salvataggio; font-size: Tema.corpo-s; color: Tema.testo-2; overflow: elide; }
+                Text {
+                    text: root.stato-salvataggio;
+                    font-size: Tema.corpo-s;
+                    color: root.stato-salvataggio == "Modifiche non salvate" ? Tema.avviso : Tema.testo-2;
+                    overflow: elide;
+                }
             }
             Rectangle { }
             Segmenti {
@@ -429,6 +450,14 @@ export component Finestra inherits Window {
             if !root.barra-media: Rectangle { width: 9px; Rectangle { width: 1px; height: 18px; background: Tema.giunto; } }
             Pulsante { testo: "Esporta…"; stile: 1; y: (parent.height - self.height) / 2; }
         }
+    }
+
+    fisso := Avviso {
+        visible: root.avviso != "";
+        x: root.sinistra;
+        y: 2 * Tema.distanza + Tema.altezza-barra;
+        width: root.l-barra;
+        testo: root.avviso;
     }
 
     // A destra: regolazioni
@@ -557,6 +586,14 @@ export component Finestra inherits Window {
             width: 56px;
             background: @linear-gradient(90deg, Tema.vetro-pieno.transparentize(1) 0%, Tema.vetro-pieno 100%);
         }
+    }
+    if root.conferma != "": Conferma {
+        z: 20;
+        titolo: "Modifiche non salvate";
+        testo: root.conferma;
+        azione: "Chiudi senza salvare";
+        confermato => { root.chiudi-senza-salvare(); }
+        annullato => { root.conferma = ""; }
     }
     }
 }

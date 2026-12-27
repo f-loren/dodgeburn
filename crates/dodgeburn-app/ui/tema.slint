@@ -26,9 +26,12 @@ export global Tema {
     out property <color> velo-ritaglio: rgba(8, 8, 8, 0.72);
     out property <color> bordo-riquadro: rgba(255, 255, 255, 0.9);
     out property <color> griglia: rgba(255, 255, 255, 0.35);
+    // velo sotto un foglio di conferma
+    out property <color> velo-foglio: rgba(0, 0, 0, 0.5);
 
     out property <length> corpo: 12.5px;
     out property <length> corpo-s: 11px;
+    out property <length> corpo-foglio: 15px;
     out property <int> peso-medio: 500;
     out property <int> peso-titolo: 650;
 
@@ -47,6 +50,7 @@ export global Tema {
     out property <length> larghezza-regolazioni: 304px;
     out property <length> altezza-barra: 44px;
     out property <length> altezza-contesto: 40px;
+    out property <length> larghezza-foglio: 420px;
     // quanto si può essere lontani da una maniglia del riquadro e afferrarla (28 px in tutto)
     out property <length> presa: 14px;
     out property <length> altezza-striscia: 80px;

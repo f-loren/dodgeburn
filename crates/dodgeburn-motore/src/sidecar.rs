@@ -626,7 +626,11 @@ mod prove {
                 .filter(|&n| intero.is_char_boundary(n))
                 .filter(|&n| !matches!(analizza(&intero[..n]), Letto::Illeggibile))
                 .collect();
-            assert!(passati.is_empty(), "{} tagli letti: {passati:?}", passati.len());
+            assert!(
+                passati.is_empty(),
+                "{} tagli letti: {passati:?}",
+                passati.len()
+            );
         }
     }
 
@@ -639,7 +643,12 @@ mod prove {
                 "\u{feff}<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n{corpo}{}<?xpacket end=\"w\"?>",
                 " ".repeat(2000)
             );
-            for testo in [xmp.clone(), pacchetto, format!("\u{feff}{xmp}"), "  \n ".into()] {
+            for testo in [
+                xmp.clone(),
+                pacchetto,
+                format!("\u{feff}{xmp}"),
+                "  \n ".into(),
+            ] {
                 assert!(matches!(analizza(&testo), Letto::SenzaBlocco), "{testo}");
             }
         }

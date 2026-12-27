@@ -1,16 +1,22 @@
 //! Finestra di Dodgeburn. Schermata 01 (Regola).
+//! Solo per le catture: `--avviso testo` e `--conferma testo` mostrano l'avviso fisso e la conferma di chiusura.
 //! `dodgeburn-app [cartella|foto] [--imposta Nome=valore,...] [--cattura file.png] [--dimensione LxA] [--cassetto]`: con una cartella (o una
 //! foto, che apre la sua cartella) la striscia mostra le foto e si può passare dall'una all'altra; i cursori
 //! partono dalla ricetta nel file XMP accanto (o dai valori di partenza), la foto si sviluppa sulla GPU a ogni
 //! modifica e la ricetta si salva nell'XMP due secondi dopo. Senza argomenti la schermata resta quella
 //! d'esempio. Dal dialogo di sistema (pulsante nel pannello Livelli, Cmd/Ctrl+O) si apre un'altra cartella.
 //! `--cattura` salva la finestra quando la foto è arrivata ed esce (prove automatiche).
+//! Lasciare una foto (altra foto, altra cartella, chiusura, Esci) applica il ritaglio aperto e scrive subito; ciò
+//! che non si riesce a scrivere resta in memoria, e prima di chiudere si chiede.
 
 mod cartella;
 mod dati;
 mod formato;
 mod istogramma;
+#[cfg(target_os = "macos")]
+mod mac;
 mod ritaglia;
+mod salvataggio;
 mod sviluppo;
 
 use cartella::Elenco;
@@ -21,6 +27,7 @@ use dodgeburn_motore::immagine;
 use dodgeburn_motore::livelli::Livello as LivelloMotore;
 use dodgeburn_motore::regolazioni::Regolazioni;
 use dodgeburn_motore::sidecar::{self, Esito, Ricetta};
+use salvataggio::{Causa, Fila, Scritta};
 use slint::{ComponentHandle, Model, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -29,6 +36,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 use sviluppo::{Lavoratore, Sviluppo};
 
 slint::include_modules!();
@@ -36,9 +44,11 @@ slint::include_modules!();
 type Modelli = Rc<[Rc<VecModel<Parametro>>; 3]>;
 
 /// Quanto aspettare dopo l'ultima modifica prima di scrivere la ricetta (SPEC §3.7).
-const ATTESA_SALVATAGGIO: std::time::Duration = std::time::Duration::from_secs(2);
+const ATTESA_SALVATAGGIO: Duration = Duration::from_secs(2);
+/// Quanto la chiusura aspetta le scritture in fila prima di chiedere (un disco lento non blocca la finestra).
+const ATTESA_CHIUSURA: Duration = Duration::from_secs(5);
 
-/// Il risultato di aprire una foto, con l'avviso da mostrare.
+/// Il risultato di aprire una foto, con l'avviso su quello che è successo al file accanto.
 type Aperta = Result<(Apertura, Option<&'static str>), String>;
 
 /// Una foto aperta: lo sviluppo, dove sta e da quale ricetta si parte.
@@ -49,8 +59,10 @@ struct Apertura {
     iniziale: Ricetta,
     /// ISO, focale, diaframma e tempo letti dagli EXIF
     scatto: Scatto,
-    /// false per una ricetta di una versione più nuova, per una cartella illeggibile e per le catture
+    /// false se il file accanto non va riscritto (`blocco`) e per le catture
     salva: bool,
+    /// perché il file accanto non si riscrive: di una versione più nuova, o illeggibile
+    blocco: Option<Causa>,
 }
 
 /// Apre la foto e la ricetta accanto: letta, messa da parte se illeggibile, in sola lettura se di una versione
@@ -58,14 +70,10 @@ struct Apertura {
 fn apri_foto(percorso: PathBuf, motore: Arc<Motore>, puo_salvare: bool) -> Aperta {
     let sviluppo =
         Sviluppo::apri(&percorso, motore).map_err(|e| format!("{}: {e}", percorso.display()))?;
-    let (iniziale, salva, avviso) = match sidecar::apri(&percorso) {
-        Ok(Esito::Nuovo) => (Ricetta::default(), true, None),
-        Ok(Esito::Letta(r)) => (r, true, None),
-        Ok(Esito::PiuNuova(r)) => (
-            r,
-            false,
-            Some("Ricetta di una versione più nuova: sola lettura"),
-        ),
+    let (iniziale, blocco, avviso) = match sidecar::apri(&percorso) {
+        Ok(Esito::Nuovo) => (Ricetta::default(), None, None),
+        Ok(Esito::Letta(r)) => (r, None, None),
+        Ok(Esito::PiuNuova(r)) => (r, Some(Causa::PiuNuova), None),
         Ok(Esito::Illeggibile { copia }) => {
             eprintln!(
                 "avviso: file accanto illeggibile, conservato in {}",
@@ -73,13 +81,15 @@ fn apri_foto(percorso: PathBuf, motore: Arc<Motore>, puo_salvare: bool) -> Apert
             );
             (
                 Ricetta::default(),
-                true,
-                Some("File accanto illeggibile, conservato in copia"),
+                None,
+                Some(
+                    "Il file accanto alla foto era illeggibile: è conservato in copia nella stessa cartella e si riparte dai valori di partenza.",
+                ),
             )
         }
         Err(e) => {
             eprintln!("errore: {e}");
-            (Ricetta::default(), false, Some("Modifiche non salvate"))
+            (Ricetta::default(), Some(Causa::NonLeggibile), None)
         }
     };
     let apertura = Apertura {
@@ -87,7 +97,8 @@ fn apri_foto(percorso: PathBuf, motore: Arc<Motore>, puo_salvare: bool) -> Apert
         scatto: exif::leggi(&percorso).unwrap_or_default(),
         percorso,
         iniziale,
-        salva: salva && puo_salvare,
+        salva: blocco.is_none() && puo_salvare,
+        blocco,
     };
     Ok((apertura, avviso))
 }
@@ -109,6 +120,7 @@ struct Corrente {
     lavoratore: Option<Rc<Lavoratore>>,
     percorso: Option<PathBuf>,
     salva: bool,
+    blocco: Option<Causa>,
     /// indice nella striscia
     indice: usize,
     /// i kelvin al centro del cursore Temperatura per la foto corrente
@@ -127,8 +139,6 @@ struct Sessione {
     attesa: slint::Timer,
     /// l'ultima foto chiesta con un clic, se non è ancora arrivata
     voluta: Cell<Option<usize>>,
-    /// lo stato di salvataggio da rimettere se la richiesta si annulla
-    stato_prima: RefCell<slint::SharedString>,
     /// manca finché non si apre una cartella
     motore: RefCell<Option<Arc<Motore>>>,
     puo_salvare: bool,
@@ -145,6 +155,17 @@ struct Sessione {
     livelli: RefCell<Vec<LivelloMotore>>,
     /// l'annulla di ogni foto aperta in questa sessione: tornando su una foto si ritrova la sua cronologia
     cronologie: RefCell<HashMap<PathBuf, Cronologia<Ricetta>>>,
+    /// il filo che scrive i file accanto
+    fila: Fila,
+    /// le foto con modifiche che non stanno (ancora) nel file: per loro vale la cronologia, non il disco
+    sospese: RefCell<HashMap<PathBuf, salvataggio::Sospesa>>,
+    /// raccoglie gli esiti mentre la fila scrive
+    scritture: slint::Timer,
+    /// l'avviso su quello che è successo aprendo la foto corrente
+    avviso_apertura: Cell<&'static str>,
+    attesa_chiusura: Cell<Duration>,
+    /// si è scelto «Chiudi senza salvare»
+    abbandona: Cell<bool>,
 }
 
 impl Sessione {
@@ -194,6 +215,7 @@ impl Sessione {
                 lavoratore: None,
                 percorso: None,
                 salva: false,
+                blocco: None,
                 indice,
                 centro: dodgeburn_motore::bianco::CENTRO_DI_SERIE,
             }),
@@ -201,7 +223,6 @@ impl Sessione {
             in_arrivo: RefCell::new(None),
             attesa: slint::Timer::default(),
             voluta: Cell::new(None),
-            stato_prima: RefCell::new(Default::default()),
             motore: RefCell::new(motore),
             puo_salvare,
             raccolta: RefCell::new(raccolta),
@@ -211,6 +232,12 @@ impl Sessione {
             ritaglio: Default::default(),
             livelli: Default::default(),
             cronologie: Default::default(),
+            fila: Fila::avvia(),
+            sospese: Default::default(),
+            scritture: slint::Timer::default(),
+            avviso_apertura: Default::default(),
+            attesa_chiusura: Cell::new(ATTESA_CHIUSURA),
+            abbandona: Cell::new(false),
         });
         ritaglia::collega(ui, &s);
         // senza foto vera lo strumento lavora sull'immagine d'esempio
@@ -230,6 +257,23 @@ impl Sessione {
         ui.on_annulla(move || dentro.annulla());
         let dentro = s.clone();
         ui.on_ripeti(move || dentro.ripeti());
+        let dentro = s.clone();
+        ui.window().on_close_requested(move || {
+            if dentro.puo_chiudere() {
+                slint::CloseRequestResponse::HideWindow
+            } else {
+                slint::CloseRequestResponse::KeepWindowShown
+            }
+        });
+        let dentro = s.clone();
+        ui.on_chiudi_senza_salvare(move || {
+            dentro.abbandona.set(true);
+            if let Some(ui) = dentro.ui.upgrade() {
+                let _ = ui.hide();
+            }
+            // dopo un Esci fermato la finestra può essere già nascosta: il ciclo si chiude comunque
+            let _ = slint::quit_event_loop();
+        });
         if let Some((a, avviso)) = aperta {
             s.installa(a, avviso);
         }
@@ -237,7 +281,17 @@ impl Sessione {
     }
 
     /// Mette la foto aperta al posto della precedente: cursori dalla sua ricetta, nuovo sviluppo.
-    fn installa(self: &Rc<Self>, a: Apertura, avviso: Option<&'static str>) {
+    fn installa(self: &Rc<Self>, mut a: Apertura, avviso: Option<&'static str>) {
+        // una foto con modifiche non ancora nel file riparte da quelle in memoria, non dal disco
+        let sospesa = self.sospese.borrow().contains_key(&a.percorso);
+        if let Some(c) = self.cronologie.borrow().get(&a.percorso) {
+            if sospesa {
+                a.iniziale = c.corrente().clone();
+            } else if let Ok(Esito::Letta(r)) = sidecar::apri(&a.percorso) {
+                // la lettura su un altro thread può essere di prima dell'ultima scrittura: si rilegge
+                a.iniziale = r;
+            }
+        }
         let centro = a.sviluppo.centro();
         self.metti_cursori(centro, &a.iniziale.regolazioni, true);
         let Some(ui) = self.ui.upgrade() else { return };
@@ -248,7 +302,7 @@ impl Sessione {
                 .unwrap_or_default()
                 .into(),
         );
-        ui.set_stato_salvataggio(avviso.unwrap_or("Modifiche salvate").into());
+        self.avviso_apertura.set(avviso.unwrap_or_default());
         let s = &a.scatto;
         ui.set_iso(s.etichetta_iso().unwrap_or_default().into());
         ui.set_focale(s.etichetta_focale().unwrap_or_default().into());
@@ -267,22 +321,36 @@ impl Sessione {
             let mut c = self.corrente.borrow_mut();
             c.lavoratore = Some(lavoratore);
             c.percorso = Some(a.percorso.clone());
-            c.salva = a.salva;
+            // modifiche fatte senza aver potuto leggere il file (o su uno più nuovo) non lo riscrivono mai più,
+            // nemmeno se adesso si legge: butterebbero quello che c'era
+            let mai = self
+                .sospese
+                .borrow()
+                .get(&a.percorso)
+                .and_then(|s| s.causa)
+                .filter(|causa| causa.blocca());
+            c.salva = a.salva && mai.is_none();
+            c.blocco = mai.or(a.blocco);
             c.centro = centro;
         }
         // lo stato di partenza si legge dai cursori (i kelvin vanno e vengono): una cronologia di prima vale
         // solo se finisce dov'è la foto adesso
-        let partenza = self.ricetta();
-        let mut cronologie = self.cronologie.borrow_mut();
-        if cronologie
-            .get(&a.percorso)
-            .is_none_or(|c| *c.corrente() != partenza)
-        {
-            cronologie.insert(a.percorso, Cronologia::nuova(partenza));
+        if !sospesa {
+            let partenza = self.ricetta();
+            let mut cronologie = self.cronologie.borrow_mut();
+            if cronologie
+                .get(&a.percorso)
+                .is_none_or(|c| *c.corrente() != partenza)
+            {
+                cronologie.insert(a.percorso.clone(), Cronologia::nuova(partenza));
+            }
         }
-        drop(cronologie);
         self.segna_selezionata();
         self.mostra();
+        if sospesa && self.corrente.borrow().salva {
+            self.spedisci(&a.percorso); // si riprova
+        }
+        self.aggiorna_stato();
     }
 
     /// Porta i cursori ai valori di `r`; con `centro_nuovo` la Temperatura cambia anche il suo centro (foto nuova).
@@ -362,25 +430,180 @@ impl Sessione {
         }
     }
 
-    /// Riparte a ogni modifica: si salva due secondi dopo l'ultima, in secondo piano.
+    /// Riparte a ogni modifica: si salva due secondi dopo l'ultima, in secondo piano. Se il file accanto non va
+    /// riscritto la modifica resta in memoria.
     fn programma_salvataggio(self: &Rc<Self>) {
-        let (salva, percorso) = {
+        let (salva, blocco, percorso) = {
             let c = self.corrente.borrow();
-            (c.salva, c.percorso.clone())
+            (c.salva, c.blocco, c.percorso.clone())
         };
-        if let (true, Some(percorso)) = (salva, percorso) {
-            if let Some(ui) = self.ui.upgrade() {
-                ui.set_stato_salvataggio("Modifiche non salvate".into());
+        let Some(percorso) = percorso.filter(|_| self.puo_salvare) else {
+            return;
+        };
+        {
+            let mut sospese = self.sospese.borrow_mut();
+            let s = sospese.entry(percorso.clone()).or_default();
+            if salva {
+                s.in_attesa = true;
+            } else {
+                // una scrittura fallita prima resta da riprovare: la memoria parte dal file vero
+                s.causa = s.causa.or(blocco);
             }
+        }
+        self.aggiorna_stato();
+        if salva {
             let dentro = self.clone();
             self.salvataggio.start(
                 slint::TimerMode::SingleShot,
                 ATTESA_SALVATAGGIO,
-                move || {
-                    dentro.scrivi(percorso.clone(), true);
-                },
+                move || dentro.spedisci(&percorso),
             );
         }
+    }
+
+    /// Mette in fila la ricetta di adesso di `percorso`: quella della sua cronologia, anche se non è più in finestra.
+    fn spedisci(self: &Rc<Self>, percorso: &Path) {
+        let Some(ricetta) = self
+            .cronologie
+            .borrow()
+            .get(percorso)
+            .map(|c| c.corrente().clone())
+        else {
+            return;
+        };
+        let n = self.fila.manda(percorso.to_path_buf(), ricetta);
+        {
+            let mut sospese = self.sospese.borrow_mut();
+            let s = sospese.entry(percorso.to_path_buf()).or_default();
+            (s.in_attesa, s.in_volo) = (false, Some(n));
+        }
+        self.aggiorna_stato();
+        if !self.scritture.running() {
+            let dentro = self.clone();
+            self.scritture.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(20),
+                move || dentro.scritture_arrivate(),
+            );
+        }
+    }
+
+    fn scritture_arrivate(&self) {
+        while let Some(esito) = self.fila.esito(Duration::ZERO) {
+            self.segna_scritta(esito);
+        }
+        if self.sospese.borrow().values().all(|s| s.in_volo.is_none()) {
+            self.scritture.stop();
+        }
+    }
+
+    /// L'esito di una scrittura: il segno sulla striscia (se la foto è nella cartella aperta) e lo stato.
+    fn segna_scritta(&self, (n, foto, causa): Scritta) {
+        if causa.is_none()
+            && let Some(ui) = self.ui.upgrade()
+            && let Some(i) = self.raccolta.borrow().foto.iter().position(|p| *p == foto)
+        {
+            let m = ui.get_striscia();
+            if let Some(mut f) = m.row_data(i) {
+                f.modificata = true;
+                m.set_row_data(i, f);
+            }
+        }
+        {
+            let mut sospese = self.sospese.borrow_mut();
+            // l'esito di una scrittura superata da una più nuova non dice niente
+            if let Some(s) = sospese.get_mut(&foto).filter(|s| s.in_volo == Some(n)) {
+                (s.in_volo, s.causa) = (None, causa);
+                if causa.is_none() && !s.in_attesa {
+                    sospese.remove(&foto);
+                }
+            }
+        }
+        self.aggiorna_stato();
+    }
+
+    /// La riga sotto il nome del file e l'avviso fisso, per la foto in finestra.
+    fn aggiorna_stato(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let c = self.corrente.borrow();
+        let Some(percorso) = &c.percorso else { return };
+        let sospese = self.sospese.borrow();
+        let sospesa = sospese.get(percorso);
+        // mentre si apre altro la riga dice quello
+        if self.in_arrivo.borrow().is_none() && self.cartella_in_arrivo.borrow().is_none() {
+            let stato = match sospesa {
+                Some(s) if s.si_sta_salvando() => "Salvataggio…",
+                Some(_) => "Modifiche non salvate",
+                None => "Modifiche salvate",
+            };
+            ui.set_stato_salvataggio(stato.into());
+        }
+        let avviso = sospesa
+            .and_then(|s| s.causa)
+            .or(c.blocco)
+            .map_or_else(|| self.avviso_apertura.get(), Causa::avviso);
+        ui.set_avviso(avviso.into());
+    }
+
+    /// Prima di lasciare la foto in finestra: il riquadro aperto diventa il suo ritaglio e quello che aspetta va
+    /// subito in fila.
+    fn lascia(self: &Rc<Self>) {
+        if self.ritaglio.borrow().aperto() {
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_strumento(0);
+            }
+            self.ritaglio_applica();
+        }
+        self.salvataggio.stop();
+        self.spedisci_se(|s| s.in_attesa);
+    }
+
+    fn spedisci_se(self: &Rc<Self>, quali: impl Fn(&salvataggio::Sospesa) -> bool) {
+        let foto: Vec<PathBuf> = self
+            .sospese
+            .borrow()
+            .iter()
+            .filter(|(_, s)| quali(s))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in &foto {
+            self.spedisci(p);
+        }
+    }
+
+    /// Applica il ritaglio aperto, manda in fila ciò che aspetta (e riprova ciò che era fallito) e aspetta la fila,
+    /// al più `attesa_chiusura`.
+    fn salva_tutto(self: &Rc<Self>) {
+        self.lascia();
+        self.spedisci_se(|s| s.in_volo.is_none() && s.causa.is_some_and(|c| !c.blocca()));
+        let limite = Instant::now() + self.attesa_chiusura.get();
+        while self.sospese.borrow().values().any(|s| s.in_volo.is_some()) {
+            let Some(esito) = self
+                .fila
+                .esito(limite.saturating_duration_since(Instant::now()))
+            else {
+                break;
+            };
+            self.segna_scritta(esito);
+        }
+    }
+
+    /// La richiesta di chiusura (finestra o Esci): se dopo aver scritto qualcosa resta fuori dal disco, si chiede.
+    fn puo_chiudere(self: &Rc<Self>) -> bool {
+        if self.abbandona.get() {
+            return true;
+        }
+        self.salva_tutto();
+        let sospese = self.sospese.borrow();
+        if sospese.is_empty() {
+            return true;
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_conferma(salvataggio::testo_conferma(sospese.values()).into());
+            ui.window().set_minimized(false); // con Esci la finestra può essere ridotta a icona
+        }
+        self.mostra();
+        false
     }
 
     /// Tutto quello che si salva accanto alla foto: cursori, ritaglio applicato e livelli.
@@ -433,40 +656,6 @@ impl Sessione {
         self.registra(None);
     }
 
-    /// Scrive la ricetta di `percorso` con i valori dei cursori, in secondo piano o subito.
-    fn scrivi(&self, percorso: PathBuf, in_secondo_piano: bool) {
-        let ricetta = self.ricetta();
-        let indice = self.corrente.borrow().indice;
-        let finestra = self.ui.clone();
-        let fatto = move |esito: Result<(), dodgeburn_motore::Errore>| {
-            if let Err(e) = &esito {
-                eprintln!("errore: ricetta non salvata: {e}");
-            }
-            let _ = finestra.upgrade_in_event_loop(move |ui| {
-                ui.set_stato_salvataggio(
-                    if esito.is_ok() {
-                        "Modifiche salvate"
-                    } else {
-                        "Modifiche non salvate"
-                    }
-                    .into(),
-                );
-                if esito.is_ok() {
-                    let m = ui.get_striscia();
-                    if let Some(mut f) = m.row_data(indice) {
-                        f.modificata = true;
-                        m.set_row_data(indice, f);
-                    }
-                }
-            });
-        };
-        if in_secondo_piano {
-            std::thread::spawn(move || fatto(sidecar::salva(&percorso, &ricetta)));
-        } else {
-            fatto(sidecar::salva(&percorso, &ricetta));
-        }
-    }
-
     /// Il clic su una miniatura. La decodifica va su un thread e la finestra resta viva; se ne fa una sola alla volta
     /// e si ricorda solo l'ultima richiesta (`voluta`). Un clic sulla foto corrente annulla la richiesta.
     fn apri_indice(self: &Rc<Self>, i: usize) {
@@ -476,28 +665,16 @@ impl Sessione {
         if i == self.corrente.borrow().indice {
             self.voluta.set(None);
             if self.in_arrivo.borrow().is_none() {
-                self.ripristina_stato();
+                self.aggiorna_stato();
             }
             return;
         }
         self.voluta.set(Some(i));
         if self.in_arrivo.borrow().is_none() {
             if let Some(ui) = self.ui.upgrade() {
-                *self.stato_prima.borrow_mut() = ui.get_stato_salvataggio();
-                ui.set_stato_salvataggio("Apro la foto…".into());
+                ui.set_stato_salvataggio("Apertura della foto…".into());
             }
             self.avvia_apertura(i);
-        }
-    }
-
-    fn ripristina_stato(&self) {
-        if let Some(ui) = self.ui.upgrade() {
-            let stato = if self.salvataggio.running() {
-                "Modifiche non salvate".into() // un cursore mosso nel frattempo aspetta ancora di essere scritto
-            } else {
-                self.stato_prima.borrow().clone()
-            };
-            ui.set_stato_salvataggio(stato);
         }
     }
 
@@ -519,7 +696,7 @@ impl Sessione {
         );
     }
 
-    /// Se la foto in apertura è pronta: la mette in finestra (dopo aver scritto la ricetta di quella lasciata) solo
+    /// Se la foto in apertura è pronta: la mette in finestra (dopo aver mandato in fila le modifiche di quella lasciata) solo
     /// se è ancora quella voluta, altrimenti la scarta e parte la voluta, se c'è.
     fn foto_arrivata(self: &Rc<Self>) {
         let (i, esito) = {
@@ -540,20 +717,14 @@ impl Sessione {
             drop(esito); // superata: libera subito la memoria
             match voluta {
                 Some(k) => self.avvia_apertura(k),
-                None => self.ripristina_stato(),
+                None => self.aggiorna_stato(),
             }
             return;
         }
         self.voluta.set(None);
         match esito {
             Ok((a, avviso)) => {
-                if self.salvataggio.running() {
-                    self.salvataggio.stop();
-                    let lasciata = self.corrente.borrow().percorso.clone();
-                    if let Some(p) = lasciata {
-                        self.scrivi(p, false);
-                    }
-                }
+                self.lascia();
                 self.corrente.borrow_mut().indice = i;
                 self.installa(a, avviso);
             }
@@ -607,7 +778,7 @@ impl Sessione {
             let _ = invia.send(apri_nuova_cartella(&percorso, motore, puo_salvare));
         });
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_stato_salvataggio("Apro la cartella…".into());
+            ui.set_stato_salvataggio("Apertura della cartella…".into());
         }
         *self.cartella_in_arrivo.borrow_mut() = Some(ricevi);
         let dentro = self.clone();
@@ -643,19 +814,10 @@ impl Sessione {
         }
     }
 
-    /// Mette la cartella nuova al posto di quella aperta: prima la ricetta della foto lasciata, poi la striscia, poi la foto.
+    /// Mette la cartella nuova al posto di quella aperta: prima le modifiche della foto lasciata, poi la striscia, poi la foto.
     fn sostituisci(self: &Rc<Self>, (e, a, avviso, motore): Nuova) {
         let Some(ui) = self.ui.upgrade() else { return };
-        if self.salvataggio.running() {
-            self.salvataggio.stop();
-            // subito e senza `scrivi`: il suo aggiornamento della striscia arriverebbe sulla striscia nuova
-            let lasciata = self.corrente.borrow().percorso.clone();
-            if let Some(p) = lasciata
-                && let Err(err) = sidecar::salva(&p, &self.ricetta())
-            {
-                eprintln!("errore: ricetta non salvata: {err}");
-            }
-        }
+        self.lascia();
         // la foto che si stava aprendo e le miniature della cartella lasciata non servono più
         self.voluta.set(None);
         *self.in_arrivo.borrow_mut() = None;
@@ -808,6 +970,7 @@ fn main() {
     let (mut percorso, mut cattura, mut valori, mut misura) =
         (None, None, Vec::new(), (1440.0, 900.0));
     let mut ritaglia_riga = None;
+    let (mut stato, mut avviso, mut conferma) = (None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -823,7 +986,10 @@ fn main() {
             // per le catture: il cassetto dei Livelli aperto (conta solo sotto 1100 px)
             "--cassetto" => ui.set_cassetto_aperto(true),
             // per le catture: la riga sotto il nome del file
-            "--stato" => ui.set_stato_salvataggio(args.next().unwrap_or_default().into()),
+            "--stato" => stato = args.next(),
+            // per le catture: l'avviso fisso e la conferma di chiusura, che senza scrivere non compaiono
+            "--avviso" => avviso = args.next(),
+            "--conferma" => conferma = args.next(),
             "--imposta" => {
                 valori = args
                     .next()
@@ -832,7 +998,8 @@ fn main() {
                     .map(String::from)
                     .collect()
             }
-            _ => percorso = Some(PathBuf::from(a)),
+            // assoluto: la stessa foto deve avere lo stesso nome anche riaprendola dal dialogo
+            _ => percorso = Some(std::path::absolute(&a).unwrap_or_else(|_| a.into())),
         }
     }
     let puo_salvare = cattura.is_none(); // le catture non scrivono accanto alle foto d'esempio
@@ -855,6 +1022,11 @@ fn main() {
         }
     };
     let sessione = Sessione::nuova(&ui, aperta, elenco, motore, puo_salvare);
+    #[cfg(target_os = "macos")]
+    {
+        let s = sessione.clone();
+        mac::intercetta_esci(move || s.puo_chiudere());
+    }
     for v in valori.iter().filter(|v| !v.is_empty()) {
         let (nome, numero) = v.split_once('=').expect("--imposta vuole Nome=valore");
         imposta(
@@ -869,6 +1041,15 @@ fn main() {
     }
     if let Some(riga) = ritaglia_riga {
         ritaglia::da_riga(&ui, &sessione, &riga);
+    }
+    if let Some(testo) = stato {
+        ui.set_stato_salvataggio(testo.into());
+    }
+    if let Some(testo) = avviso {
+        ui.set_avviso(testo.into());
+    }
+    if let Some(testo) = conferma {
+        ui.set_conferma(testo.into());
     }
     let timer = slint::Timer::default();
     if let Some(file) = cattura {
@@ -900,7 +1081,12 @@ fn main() {
             },
         );
     }
-    ui.run().unwrap();
+    let esito = ui.run();
+    // il ciclo può finire anche senza una richiesta di chiusura
+    if !sessione.abbandona.get() {
+        sessione.salva_tutto();
+    }
+    esito.unwrap();
 }
 
 // Le prove cercano gli elementi per tipo e nome, e quelle informazioni (build.rs) ci sono solo in debug.
@@ -1088,7 +1274,7 @@ mod prove {
         ui.invoke_apri_foto(0); // e si torna ad A
         attendi(&s);
         assert_eq!(ui.get_nome_file(), "a.jpg");
-        assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
+        assert_eq!(ui.get_stato_salvataggio(), "Salvataggio…");
     }
 
     /// Un livello di regolazione con una maschera di luminanza e una di colore (le forme più nuove).
@@ -1196,7 +1382,8 @@ mod prove {
         s.annulla();
         assert!(s.ritaglio.borrow().applicato.is_none());
         // e quello che si è annullato è anche nel file
-        s.scrivi(d.join("a.jpg"), false);
+        s.spedisci(&d.join("a.jpg"));
+        attendi_scritture(&s);
         assert_eq!(
             sidecar::apri(&d.join("a.jpg")).unwrap(),
             Esito::Letta(Ricetta::default())
@@ -1369,6 +1556,19 @@ mod prove {
         assert_eq!(valore(&s, "Esposizione"), 0.5);
     }
 
+    /// Aspetta che la fila abbia scritto (o rinunciato), raccogliendo gli esiti a mano.
+    fn attendi_scritture(s: &Sessione) {
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while s.sospese.borrow().values().any(|s| s.in_volo.is_some()) {
+            assert!(
+                std::time::Instant::now() < limite,
+                "la scrittura non finisce"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            s.scritture_arrivate();
+        }
+    }
+
     fn attendi_cartella(s: &Rc<Sessione>) {
         let limite = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while s.cartella_in_arrivo.borrow().is_some() {
@@ -1411,7 +1611,7 @@ mod prove {
         imposta(&ui, &s.modelli, "Esposizione", 0.5); // si muove un cursore e si cambia cartella prima dei due secondi
 
         s.apri_cartella(a.clone());
-        assert_eq!(ui.get_stato_salvataggio(), "Apro la cartella…");
+        assert_eq!(ui.get_stato_salvataggio(), "Apertura della cartella…");
         attendi_cartella(&s);
         assert!(
             vecchia.load(Ordering::Relaxed),
@@ -1430,7 +1630,8 @@ mod prove {
             "i cursori ripartono dalla foto nuova"
         );
         assert!(!s.salvataggio.running());
-        // la ricetta della foto lasciata è stata scritta subito, e non ha toccato la striscia nuova
+        // la ricetta della foto lasciata è andata in fila subito, e non ha toccato la striscia nuova
+        attendi_scritture(&s);
         let r = sidecar::apri(&da.join("a.jpg")).unwrap();
         assert!(matches!(r, Esito::Letta(r) if r.regolazioni.esposizione == 0.5));
         assert!(ui.get_striscia().iter().all(|f| !f.modificata));
@@ -1926,5 +2127,415 @@ mod prove {
                 );
             }
         }
+    }
+
+    // --- nessuna modifica si perde ---
+
+    /// La sessione su `d/a.jpg` che scrive davvero, in una finestra 1440 × 900.
+    fn con_salvataggio(d: &Path) -> (Finestra, Rc<Sessione>) {
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(d.join("a.jpg"), motore.clone(), true).unwrap();
+        let s = Sessione::nuova(
+            &ui,
+            Some(aperta),
+            cartella::apri(d).ok(),
+            Some(motore),
+            true,
+        );
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        ui.show().unwrap();
+        gira();
+        (ui, s)
+    }
+
+    fn gira() {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+    }
+
+    fn letta(foto: &Path) -> Ricetta {
+        match sidecar::apri(foto).unwrap() {
+            Esito::Letta(r) => r,
+            altro => panic!("{}: {altro:?}", foto.display()),
+        }
+    }
+
+    /// Fa fallire ogni scrittura accanto a `foto` (le prove girano anche come root: `chmod` non basta).
+    fn blocca(foto: &Path) {
+        std::fs::create_dir(sidecar::percorso(foto)).unwrap();
+    }
+
+    fn vai(ui: &Finestra, s: &Rc<Sessione>, i: i32) {
+        ui.invoke_apri_foto(i);
+        attendi(s);
+        gira();
+    }
+
+    fn premi(ui: &Finestra, tasto: slint::platform::Key) {
+        use slint::platform::WindowEvent;
+        let text: slint::SharedString = tasto.into();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        gira();
+    }
+
+    fn chiudi(ui: &Finestra) {
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        gira();
+    }
+
+    /// Il testo dell'avviso o della conferma, se c'è.
+    fn etichetta(ui: &Finestra, tipo: &str) -> Option<String> {
+        ElementHandle::find_by_element_type_name(ui, tipo)
+            .next()
+            .and_then(|e| e.accessible_label())
+            .map(String::from)
+            .filter(|t| !t.is_empty())
+    }
+
+    fn pulsante(ui: &Finestra, nome: &str) -> ElementHandle {
+        ElementHandle::find_by_element_type_name(ui, "Pulsante")
+            .find(|e| e.accessible_label().is_some_and(|l| l == nome))
+            .unwrap_or_else(|| panic!("manca il pulsante «{nome}»"))
+    }
+
+    /// Apre Ritaglia con il rapporto 1 : 1, senza «Fine».
+    fn ritaglio_aperto(ui: &Finestra, s: &Rc<Sessione>) {
+        ritaglia::da_riga(ui, s, "Rapporto=2");
+        gira();
+    }
+
+    #[test]
+    fn due_salvataggi_ravvicinati_vince_l_ultimo() {
+        let d = cartella_di_prova("fila", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        for k in 1..=60 {
+            imposta(&ui, &s.modelli, "Esposizione", k as f32 * 0.05);
+            s.spedisci(&d.join("a.jpg"));
+        }
+        attendi_scritture(&s);
+        assert_eq!(letta(&d.join("a.jpg")).regolazioni.esposizione, 3.0);
+    }
+
+    #[test]
+    fn una_foto_non_scritta_torna_con_i_suoi_cursori_e_il_suo_annulla() {
+        let d = cartella_di_prova("non-scritta", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        blocca(&d.join("a.jpg"));
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        vai(&ui, &s, 1);
+        vai(&ui, &s, 0);
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        s.annulla();
+        assert_eq!(valore(&s, "Esposizione"), 0.0);
+        s.ripeti();
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+    }
+
+    #[test]
+    fn il_ritaglio_aperto_si_applica_cambiando_foto() {
+        let d = cartella_di_prova("ritaglio-foto", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglio_aperto(&ui, &s);
+        vai(&ui, &s, 1);
+        attendi_scritture(&s);
+        assert!(letta(&d.join("a.jpg")).ritaglio.is_some());
+        assert_eq!(ui.get_strumento(), 0);
+    }
+
+    #[test]
+    fn il_ritaglio_aperto_si_applica_cambiando_cartella() {
+        let d = cartella_di_prova("ritaglio-da", &["a.jpg"]);
+        let altra = cartella_di_prova("ritaglio-a", &["x.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglio_aperto(&ui, &s);
+        s.apri_cartella(altra);
+        attendi_cartella(&s);
+        attendi_scritture(&s);
+        assert!(letta(&d.join("a.jpg")).ritaglio.is_some());
+    }
+
+    #[test]
+    fn il_ritaglio_aperto_si_applica_chiudendo() {
+        let d = cartella_di_prova("ritaglio-chiusura", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglio_aperto(&ui, &s);
+        chiudi(&ui);
+        assert!(letta(&d.join("a.jpg")).ritaglio.is_some());
+        assert!(!ui.window().is_visible());
+    }
+
+    #[test]
+    fn un_riquadro_non_toccato_non_e_un_passo_ne_un_file() {
+        let d = cartella_di_prova("ritaglio-intatto", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglia::da_riga(&ui, &s, "");
+        gira();
+        vai(&ui, &s, 1);
+        ritaglia::da_riga(&ui, &s, "");
+        gira();
+        chiudi(&ui);
+        for f in ["a.jpg", "b.jpg"] {
+            assert!(!sidecar::percorso(&d.join(f)).exists(), "{f}");
+        }
+    }
+
+    #[test]
+    fn esc_in_ritaglia_abbandona_il_riquadro() {
+        use slint::platform::Key;
+        let d = cartella_di_prova("ritaglio-esc", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        ritaglia::da_riga(&ui, &s, "Rapporto=5,Fine=1");
+        gira();
+        let prima = s.ricetta();
+        ritaglio_aperto(&ui, &s);
+        premi(&ui, Key::Escape);
+        assert_eq!(ui.get_strumento(), 0);
+        assert_eq!(s.ricetta(), prima);
+        assert_eq!(s.ritaglio.borrow().da_mostrare(), prima.ritaglio);
+        // nessun passo di cronologia: un solo annulla torna alla foto intera
+        s.annulla();
+        assert!(s.ritaglio.borrow().applicato.is_none());
+    }
+
+    #[test]
+    fn con_il_menu_dei_rapporti_aperto_esc_chiude_solo_il_menu() {
+        use slint::platform::Key;
+        let (ui, s) = con_ritaglio();
+        let menu = cursore(&ui, "Rapporto");
+        let (p, m) = (menu.absolute_position(), menu.size());
+        let centro = (p.x + m.width / 2.0, p.y + m.height / 2.0);
+        trascina_puntatore(&ui, centro, centro);
+        gira();
+        let voce = || ElementHandle::find_by_accessible_label(&ui, "16 : 9").next();
+        assert!(voce().is_some(), "il menu è aperto");
+        premi(&ui, Key::Escape);
+        assert!(voce().is_none(), "il menu è chiuso");
+        assert_eq!(ui.get_strumento(), 1);
+        assert!(s.ritaglio.borrow().aperto());
+        premi(&ui, Key::Escape);
+        assert_eq!(ui.get_strumento(), 0);
+    }
+
+    #[test]
+    fn chiudendo_entro_due_secondi_la_modifica_si_scrive() {
+        let d = cartella_di_prova("chiusura", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        chiudi(&ui);
+        assert_eq!(letta(&d.join("a.jpg")).regolazioni.esposizione, 0.5);
+        assert!(!ui.window().is_visible());
+    }
+
+    #[test]
+    fn chiudendo_con_modifiche_che_non_si_scrivono_si_avvisa() {
+        use slint::platform::Key;
+        let d = cartella_di_prova("avviso-chiusura", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        blocca(&d.join("a.jpg"));
+        blocca(&d.join("b.jpg"));
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        chiudi(&ui);
+        assert!(ui.window().is_visible());
+        let testo = etichetta(&ui, "Conferma").expect("la conferma");
+        assert!(
+            testo.starts_with("Modifiche non salvate. Le modifiche di una foto"),
+            "{testo}"
+        );
+        // è un foglio: né tasti né clic arrivano a ciò che sta sotto
+        premi(&ui, Key::Tab);
+        assert!(!ui.get_alterna());
+        con_tasti(&ui, true, false, "z");
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        for nome in ["Ritaglia", "Modifiche non salvate"] {
+            if let Some(e) = ElementHandle::find_by_accessible_label(&ui, nome).next() {
+                let (p, m) = (e.absolute_position(), e.size());
+                let centro = (p.x + m.width / 2.0, p.y + m.height / 2.0);
+                trascina_puntatore(&ui, centro, centro);
+            }
+        }
+        gira();
+        assert_eq!(ui.get_strumento(), 0);
+        premi(&ui, Key::Escape);
+        assert!(etichetta(&ui, "Conferma").is_none() && ui.window().is_visible());
+
+        // due foto, e «Annulla»
+        vai(&ui, &s, 1);
+        imposta(&ui, &s.modelli, "Ombre", 20.0);
+        chiudi(&ui);
+        let testo = etichetta(&ui, "Conferma").expect("la conferma");
+        assert!(testo.contains("di 2 foto"), "{testo}");
+        pulsante(&ui, "Annulla").invoke_accessible_default_action();
+        gira();
+        assert!(etichetta(&ui, "Conferma").is_none() && ui.window().is_visible());
+        chiudi(&ui);
+        pulsante(&ui, "Chiudi senza salvare").invoke_accessible_default_action();
+        gira();
+        assert!(!ui.window().is_visible());
+    }
+
+    #[test]
+    fn lo_stato_dice_il_vero_e_l_avviso_resta_finche_dura_la_causa() {
+        let d = cartella_di_prova("stato", &["a.jpg", "b.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        let y_foto = |ui: &Finestra| cursore(ui, "Foto aperta").absolute_position().y;
+        let y0 = y_foto(&ui);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        assert_eq!(ui.get_stato_salvataggio(), "Salvataggio…");
+        assert!(etichetta(&ui, "Avviso").is_none());
+        let aspetta = |stato: &str| {
+            i_slint_backend_testing::mock_elapsed_time(ATTESA_SALVATAGGIO);
+            let limite = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while ui.get_stato_salvataggio() != stato {
+                assert!(std::time::Instant::now() < limite, "manca «{stato}»");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                gira();
+            }
+        };
+        aspetta("Modifiche salvate");
+        assert!(ui.get_striscia().row_data(0).unwrap().modificata);
+
+        std::fs::remove_file(sidecar::percorso(&d.join("a.jpg"))).unwrap();
+        blocca(&d.join("a.jpg"));
+        imposta(&ui, &s.modelli, "Esposizione", 1.0);
+        aspetta("Modifiche non salvate");
+        let testo = etichetta(&ui, "Avviso").expect("l'avviso fisso");
+        assert!(testo.starts_with("Modifiche non salvate."), "{testo}");
+        for (l, a) in [(1440.0, 900.0), (800.0, 700.0)] {
+            ui.window().set_size(slint::LogicalSize::new(l, a));
+            gira();
+            let avviso = ElementHandle::find_by_element_type_name(&ui, "Avviso")
+                .next()
+                .unwrap();
+            let sotto = avviso.absolute_position().y + avviso.size().height;
+            assert!(y_foto(&ui) >= sotto, "a {l} px l'avviso copre la foto");
+            assert!(
+                avviso.absolute_position().x + avviso.size().width <= l,
+                "a {l} px l'avviso esce"
+            );
+            // con lo strumento Ritaglia anche la barra di contesto scende sotto l'avviso
+            ui.set_strumento(1);
+            gira();
+            let barra = cursore_gruppo(&ui, "Opzioni del ritaglio");
+            assert!(barra.absolute_position().y >= sotto, "a {l} px");
+            ui.set_strumento(0);
+            gira();
+        }
+        // resta mentre si riprova, e sparisce quando la scrittura riesce
+        imposta(&ui, &s.modelli, "Esposizione", 1.5);
+        assert_eq!(ui.get_stato_salvataggio(), "Salvataggio…");
+        assert!(etichetta(&ui, "Avviso").is_some());
+        // sull'altra foto non c'è
+        vai(&ui, &s, 1);
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+        assert!(etichetta(&ui, "Avviso").is_none());
+        // tornando su A, con la cartella di nuovo scrivibile, si riprova da sola
+        std::fs::remove_dir(sidecar::percorso(&d.join("a.jpg"))).unwrap();
+        vai(&ui, &s, 0);
+        aspetta("Modifiche salvate");
+        assert_eq!(letta(&d.join("a.jpg")).regolazioni.esposizione, 1.5);
+        assert!(etichetta(&ui, "Avviso").is_none());
+        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        gira();
+        assert_eq!(y_foto(&ui), y0);
+    }
+
+    #[test]
+    fn una_ricetta_piu_nuova_resta_in_memoria_e_il_file_non_si_tocca() {
+        let d = cartella_di_prova("piu-nuova", &["a.jpg", "b.jpg"]);
+        let a = d.join("a.jpg");
+        sidecar::salva(&a, &Ricetta::default()).unwrap();
+        let file = sidecar::percorso(&a);
+        let testo = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("Versione>2<", "Versione>9<")
+            .replace("Versione=\"2\"", "Versione=\"9\"");
+        std::fs::write(&file, &testo).unwrap();
+        let (ui, s) = con_salvataggio(&d);
+        let avviso = etichetta(&ui, "Avviso").expect("l'avviso");
+        assert!(avviso.contains("versione più nuova"), "{avviso}");
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
+        vai(&ui, &s, 1);
+        vai(&ui, &s, 0);
+        assert_eq!(valore(&s, "Esposizione"), 0.5);
+        chiudi(&ui);
+        let conferma = etichetta(&ui, "Conferma").expect("la conferma");
+        assert!(conferma.contains("versione più nuova"), "{conferma}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), testo);
+    }
+
+    /// Un file accanto che non si lascia leggere finché nessuno ci scrive: la scrittura resta appesa.
+    #[cfg(unix)]
+    #[test]
+    fn un_disco_lento_non_blocca_la_chiusura() {
+        let d = cartella_di_prova("disco-lento", &["a.jpg"]);
+        let (ui, s) = con_salvataggio(&d);
+        s.attesa_chiusura.set(std::time::Duration::from_millis(300));
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(sidecar::percorso(&d.join("a.jpg")))
+            .status()
+            .unwrap();
+        assert!(fifo.success());
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        chiudi(&ui);
+        assert!(ui.window().is_visible());
+        let testo = etichetta(&ui, "Conferma").expect("la conferma");
+        assert!(testo.contains("non è ancora finito"), "{testo}");
+        assert_eq!(ui.get_stato_salvataggio(), "Salvataggio…");
+    }
+
+    #[test]
+    fn un_file_illeggibile_conservato_in_copia_si_dice_nell_avviso() {
+        let d = cartella_di_prova("conservato", &["a.jpg", "b.jpg"]);
+        std::fs::write(sidecar::percorso(&d.join("a.jpg")), "<x:xmpmeta").unwrap();
+        let (ui, s) = con_salvataggio(&d);
+        let avviso = etichetta(&ui, "Avviso").expect("l'avviso");
+        assert!(avviso.contains("conservato in copia"), "{avviso}");
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche salvate");
+        vai(&ui, &s, 1);
+        assert!(etichetta(&ui, "Avviso").is_none());
+    }
+
+    /// Aperta senza poter leggere il file, la modifica parte dai valori di partenza: se poi il file torna
+    /// leggibile, scriverla butterebbe la ricetta che c'era.
+    #[test]
+    fn una_modifica_fatta_senza_leggere_il_file_non_lo_riscrive_mai() {
+        let d = cartella_di_prova("mai-letto", &["a.jpg", "b.jpg"]);
+        let a = d.join("a.jpg");
+        blocca(&a);
+        let (ui, s) = con_salvataggio(&d);
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        vai(&ui, &s, 1);
+        std::fs::remove_dir(sidecar::percorso(&a)).unwrap();
+        let mut c_era = Ricetta::default();
+        c_era.regolazioni.ombre = 40.0;
+        sidecar::salva(&a, &c_era).unwrap();
+        vai(&ui, &s, 0);
+        imposta(&ui, &s.modelli, "Esposizione", 1.0);
+        assert_eq!(ui.get_stato_salvataggio(), "Modifiche non salvate");
+        chiudi(&ui);
+        assert!(etichetta(&ui, "Conferma").is_some());
+        assert_eq!(letta(&a), c_era);
+    }
+
+    #[test]
+    fn le_catture_non_scrivono_e_non_avvisano() {
+        let d = cartella_di_prova("cattura", &["a.jpg"]);
+        init_no_event_loop();
+        let ui = Finestra::new().unwrap();
+        let motore = Sviluppo::motore().unwrap();
+        let aperta = apri_foto(d.join("a.jpg"), motore.clone(), false).unwrap();
+        let s = Sessione::nuova(&ui, Some(aperta), None, Some(motore), false);
+        ui.show().unwrap();
+        imposta(&ui, &s.modelli, "Esposizione", 0.5);
+        chiudi(&ui);
+        assert!(!ui.window().is_visible());
+        assert!(!sidecar::percorso(&d.join("a.jpg")).exists());
     }
 }
