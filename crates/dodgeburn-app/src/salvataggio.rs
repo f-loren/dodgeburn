@@ -4,10 +4,23 @@
 
 use dodgeburn_motore::sidecar::{self, Ricetta};
 use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+pub const ILLEGGIBILE: &str = "Il file accanto alla foto era illeggibile: è conservato in copia nella stessa cartella e si riparte dai valori di partenza.";
+pub const ILLEGGIBILE_IN_MEMORIA: &str = "Il file accanto alla foto era illeggibile: è conservato in copia nella stessa cartella e si riparte dalle modifiche in memoria.";
+pub const CAMBIATO: &str = "Il file accanto alla foto era cambiato: quello trovato è conservato in copia nella stessa cartella.";
+
+/// Che cosa è successo al file accanto di una foto e non è ancora stato detto in finestra. Si ricorda per percorso:
+/// chi lo scopre (un'apertura poi superata, la scrittura di una foto lasciata) può non averla davanti.
+pub fn da_dire() -> MutexGuard<'static, BTreeMap<PathBuf, &'static str>> {
+    static DA_DIRE: Mutex<BTreeMap<PathBuf, &str>> = Mutex::new(BTreeMap::new());
+    DA_DIRE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Perché le modifiche di una foto non arrivano nel file.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,26 +129,47 @@ pub fn testo_conferma<'a>(sospese: impl Iterator<Item = &'a Sospesa>) -> String 
     format!("Le modifiche di {quante} non si possono salvare{perche}. Chiudendo andranno perse.")
 }
 
-/// Com'è andata la scrittura numero `.0` della foto `.1`: `None` è riuscita.
-pub type Scritta = (u64, PathBuf, Option<Causa>);
+/// Com'è andata la scrittura numero `n` di `foto`.
+pub struct Scritta {
+    pub n: u64,
+    pub foto: PathBuf,
+    pub ricetta: Ricetta,
+    /// riuscita: con la copia tenuta del file trovato, se è servita
+    pub esito: Result<Option<PathBuf>, Causa>,
+}
 
 pub struct Fila {
     invia: Sender<(u64, PathBuf, Ricetta)>,
     esiti: Receiver<Scritta>,
     ultimo: Cell<u64>,
+    /// la ricetta che si sa in ogni file: quella letta aprendo la foto, poi l'ultima scritta da qui
+    note: Arc<Mutex<HashMap<PathBuf, Ricetta>>>,
 }
 
 impl Fila {
     pub fn avvia() -> Self {
         let (invia, lavori) = channel::<(u64, PathBuf, Ricetta)>();
         let (fatto, esiti) = channel();
+        let note: Arc<Mutex<HashMap<PathBuf, Ricetta>>> = Default::default();
+        let sue = note.clone();
         std::thread::spawn(move || {
             for (n, foto, ricetta) in lavori {
-                let causa = sidecar::salva_io(&foto, &ricetta).err().map(|e| {
+                // il lucchetto non resta preso mentre si scrive: la finestra non aspetta un disco lento
+                let nota = sue.lock().unwrap().get(&foto).cloned();
+                let esito = sidecar::salva_io(&foto, &ricetta, nota.as_ref()).map_err(|e| {
                     eprintln!("errore: ricetta non salvata: {e}");
                     Causa::di(&e, &foto)
                 });
-                if fatto.send((n, foto, causa)).is_err() {
+                if esito.is_ok() {
+                    sue.lock().unwrap().insert(foto.clone(), ricetta.clone());
+                }
+                let scritta = Scritta {
+                    n,
+                    foto,
+                    ricetta,
+                    esito,
+                };
+                if fatto.send(scritta).is_err() {
                     return;
                 }
             }
@@ -144,7 +178,13 @@ impl Fila {
             invia,
             esiti,
             ultimo: Cell::new(0),
+            note,
         }
+    }
+
+    /// La ricetta trovata nel file di `foto`, con niente di suo in fila.
+    pub fn letta(&self, foto: PathBuf, ricetta: Ricetta) {
+        self.note.lock().unwrap().insert(foto, ricetta);
     }
 
     /// Mette una scrittura in fila e ne dà il numero. Se il filo si è fermato l'esito non arriva mai, e la foto

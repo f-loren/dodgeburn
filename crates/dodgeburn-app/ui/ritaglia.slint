@@ -226,6 +226,7 @@ export component SchermataRitaglio inherits Rectangle {
                 y: (parent.height - self.height) / 2;
                 testo: Ritagliatore.rapporto;
                 nome: "Rapporto";
+                attivo: root.strumento == 1;
                 freccia: @image-url("../assets/icone/chevron-down.svg");
                 segno: @image-url("../assets/icone/check.svg");
                 voci: Ritagliatore.voci;

@@ -192,6 +192,12 @@ export component Finestra inherits Window {
     // il testo della conferma di chiusura; vuoto se non si sta chiedendo
     in-out property <string> conferma;
     callback chiudi-senza-salvare();
+    // il pulsante della conferma che Invio e Spazio premono: 0 «Annulla», 1 «Chiudi senza salvare»
+    private property <int> scelta: 0;
+    // il foglio prende la tastiera anche se il fuoco stava su qualcosa che si è nascosto
+    changed conferma => {
+        if root.conferma == "" { root.scelta = 0; } else { radice.focus(); }
+    }
     in property <string> zoom: "52%";
     in property <string> cartella: "Lago, settembre 2026";
     in property <string> cartella-dettaglio: "16 foto, Nikon D610";
@@ -208,7 +214,11 @@ export component Finestra inherits Window {
     in property <string> fusione: "Normale";
     in property <string> nome-livello: "Sviluppo";
     in-out property <int> strumento: 0;
-    changed strumento => { Ritagliatore.strumento-scelto(root.strumento); }
+    changed strumento => {
+        Ritagliatore.strumento-scelto(root.strumento);
+        // lasciando Ritaglia il riquadro si nasconde e Slint gli toglie il fuoco senza darlo a nessuno
+        if root.strumento != 1 { radice.focus(); }
+    }
     // Tab nasconde i pannelli e li rimostra.
     in-out property <bool> alterna: false;
     out property <length> scorrimento-regolazioni: fl.content-y;
@@ -253,14 +263,22 @@ export component Finestra inherits Window {
     private property <image> i-cartella: @image-url("../assets/icone/folder-open.svg");
 
     // Avvolge tutto: i tasti non gestiti da un cursore salgono fin qui anche dopo un clic su un pannello.
-    FocusScope {
+    radice := FocusScope {
         width: 100%;
         height: 100%;
         init => { self.focus(); }
-        // La conferma è un foglio: nessun tasto arriva a ciò che sta sotto. Esc e Invio sono «Annulla».
+        // La conferma è un foglio: nessun tasto arriva a ciò che sta sotto. Tab e frecce cambiano la scelta, Invio
+        // e Spazio la premono, Esc è «Annulla».
         capture-key-pressed(e) => {
             if root.conferma == "" { return reject; }
-            if e.text == Key.Escape || e.text == Key.Return { root.conferma = ""; }
+            if e.text == Key.Escape {
+                root.conferma = "";
+            } else if e.text == Key.Return || e.text == " " {
+                if root.scelta == 1 { root.chiudi-senza-salvare(); } else { root.conferma = ""; }
+            } else if e.text == Key.Tab || e.text == Key.Backtab || e.text == Key.LeftArrow || e.text == Key.RightArrow
+                || e.text == Key.UpArrow || e.text == Key.DownArrow {
+                root.scelta = 1 - root.scelta;
+            }
             accept
         }
         key-pressed(e) => {
@@ -592,6 +610,7 @@ export component Finestra inherits Window {
         titolo: "Modifiche non salvate";
         testo: root.conferma;
         azione: "Chiudi senza salvare";
+        su-azione: root.scelta == 1;
         confermato => { root.chiudi-senza-salvare(); }
         annullato => { root.conferma = ""; }
     }

@@ -139,6 +139,8 @@ export component Pulsante inherits Rectangle {
     in property <string> testo;
     // 0 normale, 1 principale, 2 senza fondo con bordo
     in property <int> stile: 0;
+    // scelto con la tastiera: l'anello, staccato per vedersi anche sul pulsante principale
+    in property <bool> scelto;
     callback premuto();
     height: Tema.riga;
     border-radius: Tema.r-controllo;
@@ -158,6 +160,15 @@ export component Pulsante inherits Rectangle {
         vertical-alignment: center;
     }
     TouchArea { clicked => { root.premuto(); } }
+    if root.scelto: Rectangle {
+        x: -2 * Tema.anello;
+        y: -2 * Tema.anello;
+        width: parent.width + 4 * Tema.anello;
+        height: parent.height + 4 * Tema.anello;
+        border-radius: Tema.r-controllo + 2 * Tema.anello;
+        border-width: Tema.anello;
+        border-color: Tema.accento-linea;
+    }
 }
 
 export component PulsanteIcona inherits Rectangle {
@@ -226,6 +237,9 @@ export component MenuAComparsa inherits Rectangle {
     in property <[string]> voci;
     in property <int> scelta: -1;
     in property <image> segno;
+    // quando chi lo contiene esce di scena il menu si chiude: il PopupWindow resterebbe sopra tutto
+    in property <bool> attivo: true;
+    changed attivo => { if !self.attivo { menu.close(); } }
     callback scelta-fatta(int);
     height: 24px;
     border-radius: Tema.r-controllo;

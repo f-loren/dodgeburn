@@ -35,6 +35,8 @@ export component Conferma inherits Rectangle {
     in property <string> titolo;
     in property <string> testo;
     in property <string> azione;
+    // con la tastiera è scelta l'azione, invece di «Annulla»
+    in property <bool> su-azione;
     callback confermato();
     callback annullato();
     background: Tema.velo-foglio;
@@ -68,8 +70,8 @@ export component Conferma inherits Rectangle {
                 alignment: end;
                 spacing: Tema.distanza;
                 padding-top: Tema.distanza;
-                Pulsante { testo: root.azione; stile: 2; premuto => { root.confermato(); } }
-                Pulsante { testo: "Annulla"; stile: 1; premuto => { root.annullato(); } }
+                Pulsante { testo: root.azione; stile: 2; scelto: root.su-azione; premuto => { root.confermato(); } }
+                Pulsante { testo: "Annulla"; stile: 1; scelto: !root.su-azione; premuto => { root.annullato(); } }
             }
         }
     }

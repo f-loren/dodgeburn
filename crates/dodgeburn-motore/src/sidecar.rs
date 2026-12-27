@@ -1,7 +1,8 @@
 //! La ricetta di una foto nel file XMP accanto: `foto.NEF.xmp` (SPEC §3.7, R35). Il blocco di Dodgeburn ha un
 //! suo spazio dei nomi; se il file esiste già (darktable, per esempio) si aggiorna solo quel blocco e il resto
 //! resta com'è. Regole: scrittura su temporaneo + fsync + rename; un file illeggibile non si riscrive mai, si
-//! rinomina in copia con data e ora; un file di una versione più nuova non si riscrive.
+//! rinomina in copia con data e ora; un file di una versione più nuova non si riscrive; una ricetta cambiata da
+//! fuori si sostituisce solo dopo aver tenuto una copia del file.
 //! La ricetta ha le regolazioni (una proprietà per cursore), il ritaglio e i livelli con le maschere (ognuno un
 //! testo JSON in una proprietà: `Ritaglio`, `Livelli`). Versione 2 dal ritaglio e dai livelli in poi.
 //! shortcut: dei livelli si salvano solo quelli di regolazione, con le loro maschere in ogni forma; quelli di pixel,
@@ -124,11 +125,16 @@ enum Letto {
 
 /// Il testo è un XML ben formato dall'inizio alla fine. Serve perché `xmp_toolkit` accetta anche un file tronco e
 /// ne legge quello che c'è: una ricetta a metà passerebbe per buona. Un file di soli spazi non ha niente da
-/// perdere; uno di 0 byte è un salvataggio mai arrivato sul disco.
+/// perdere; uno di 0 byte, o di soli byte zero, è un salvataggio mai arrivato sul disco.
 fn intero(testo: &str) -> bool {
-    // gli zeri in coda sono il riempimento di certi programmi
-    let xml = testo.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    !testo.is_empty() && (xml.is_empty() || roxmltree::Document::parse(xml).is_ok())
+    // gli zeri in coda sono il riempimento di certi programmi. Solo in coda: al parser va il testo com'è, e con
+    // qualcosa prima di `<?xml` lo darebbe per vuoto
+    let xml = testo.trim_end_matches(|c: char| c == '\0' || c.is_whitespace());
+    if xml.is_empty() {
+        !testo.is_empty() && !testo.contains('\0')
+    } else {
+        roxmltree::Document::parse(xml).is_ok()
+    }
 }
 
 fn analizza(testo: &str) -> Letto {
@@ -148,12 +154,15 @@ fn analizza(testo: &str) -> Letto {
         return Letto::Illeggibile;
     };
     let mut ricetta = Ricetta::default();
+    // di una versione più nuova si salta quello che non si conosce: il file non si riscrive comunque
+    let nuova = versione > VERSIONE;
     for (nome, campo) in campi(&mut ricetta.regolazioni) {
         // un campo che manca vale zero (una versione più vecchia o più nuova non lo conosce); uno che c'è ma
         // non è un numero finito rende illeggibile la ricetta
         if let Some(v) = meta.property(NS, nome) {
             match v.value.parse::<f32>() {
                 Ok(x) if x.is_finite() => *campo = x,
+                _ if nuova => {}
                 _ => return Letto::Illeggibile,
             }
         }
@@ -162,22 +171,24 @@ fn analizza(testo: &str) -> Letto {
     if let Some(v) = meta.property(NS, "Ritaglio") {
         match serde_json::from_str(&v.value) {
             Ok(r) => ricetta.ritaglio = Some(r),
+            Err(_) if nuova => {}
             Err(_) => return Letto::Illeggibile,
         }
     }
     if let Some(v) = meta.property(NS, "Livelli") {
         match livelli_da_testo(&v.value) {
             Some(l) => ricetta.livelli = l,
+            None if nuova => {}
             None => return Letto::Illeggibile,
         }
     }
     Letto::Blocco { versione, ricetta }
 }
 
-/// Rinomina `file` in una copia con data e ora (UTC), senza mai sovrascrivere un'altra copia.
-fn metti_da_parte(file: &Path) -> Result<PathBuf, Errore> {
+/// Il nome di una copia di `file`: `<file>.<perche>-<data e ora UTC>`, mai quello di una copia che c'è già.
+fn nome_di_copia(file: &Path, perche: &str) -> PathBuf {
     let base = format!(
-        "{}.illeggibile-{}",
+        "{}.{perche}-{}",
         file.display(),
         data_ora(SystemTime::now())
     );
@@ -188,7 +199,24 @@ fn metti_da_parte(file: &Path) -> Result<PathBuf, Errore> {
         }
         copia = PathBuf::from(format!("{base}-{n}"));
     }
+    copia
+}
+
+/// Rinomina `file` in una copia con data e ora.
+fn metti_da_parte(file: &Path) -> Result<PathBuf, Errore> {
+    let copia = nome_di_copia(file, "illeggibile");
     fs::rename(file, &copia).map_err(errore)?;
+    Ok(copia)
+}
+
+/// Scrive accanto a `file` una copia di `testo`, il suo contenuto: `file` resta dov'è.
+fn tieni_copia(file: &Path, testo: &str) -> std::io::Result<PathBuf> {
+    let copia = nome_di_copia(file, "precedente");
+    let mut f = File::create_new(&copia)?;
+    if let Err(e) = f.write_all(testo.as_bytes()).and_then(|()| f.sync_all()) {
+        let _ = fs::remove_file(&copia);
+        return Err(e);
+    }
     Ok(copia)
 }
 
@@ -216,6 +244,16 @@ fn data_ora(t: SystemTime) -> String {
 
 /// Legge la ricetta accanto a `foto`. Un file illeggibile viene messo da parte (mai riscritto).
 pub fn apri(foto: &Path) -> Result<Esito, Errore> {
+    Ok(match leggi(foto)? {
+        Esito::Illeggibile { copia } => Esito::Illeggibile {
+            copia: metti_da_parte(&copia)?,
+        },
+        esito => esito,
+    })
+}
+
+/// Come `apri`, ma non tocca il disco: un file illeggibile resta al suo posto, ed è quello che dà in `copia`.
+pub fn leggi(foto: &Path) -> Result<Esito, Errore> {
     let file = percorso(foto);
     let testo = match fs::read(&file) {
         Ok(b) => String::from_utf8(b).ok(),
@@ -228,9 +266,7 @@ pub fn apri(foto: &Path) -> Result<Esito, Errore> {
             Esito::PiuNuova(ricetta)
         }
         Some(Letto::Blocco { ricetta, .. }) => Esito::Letta(ricetta),
-        Some(Letto::Illeggibile) | None => Esito::Illeggibile {
-            copia: metti_da_parte(&file)?,
-        },
+        Some(Letto::Illeggibile) | None => Esito::Illeggibile { copia: file },
     })
 }
 
@@ -259,12 +295,19 @@ fn pulisci_temporanei(file: &Path) {
 /// Scrive la ricetta nel blocco di Dodgeburn di `foto.xmp`, lasciando il resto del file com'è. Rifiuta di
 /// riscrivere un file di una versione più nuova; uno illeggibile lo mette da parte e ne scrive uno nuovo.
 pub fn salva(foto: &Path, ricetta: &Ricetta) -> Result<(), Errore> {
-    salva_io(foto, ricetta).map_err(errore)
+    salva_io(foto, ricetta, None).map(drop).map_err(errore)
 }
 
 /// Come `salva`, ma l'errore tiene il suo genere (cartella in sola lettura, disco pieno, permessi): chi mostra
 /// l'avviso deve poter dire che cosa è successo.
-pub fn salva_io(foto: &Path, ricetta: &Ricetta) -> std::io::Result<()> {
+/// `partenza` è la ricetta che si sa nel file (letta aprendo la foto, o l'ultima scritta): se adesso ce n'è un'altra,
+/// diversa anche da quella da scrivere, prima se ne tiene una copia, e senza copia non si scrive. Restituisce la
+/// copia tenuta (di una ricetta cambiata o di un file illeggibile), se ce n'è una.
+pub fn salva_io(
+    foto: &Path,
+    ricetta: &Ricetta,
+    partenza: Option<&Ricetta>,
+) -> std::io::Result<Option<PathBuf>> {
     use std::io::Error;
     let file = percorso(foto);
     let esistente = match fs::read(&file) {
@@ -272,6 +315,14 @@ pub fn salva_io(foto: &Path, ricetta: &Ricetta) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    // nel file vanno solo i livelli di regolazione: si confronta quello che ci può stare
+    let salvabile = |r: &Ricetta| {
+        let mut r = r.clone();
+        r.livelli
+            .retain(|l| matches!(l.contenuto, Contenuto::Regolazione(_)));
+        r
+    };
+    let mut copia = None;
     let mut meta = match esistente {
         None => XmpMeta::new().map_err(Error::other)?,
         Some(testo) => match testo.as_deref().map(analizza) {
@@ -282,13 +333,19 @@ pub fn salva_io(foto: &Path, ricetta: &Ricetta) -> std::io::Result<()> {
                 )));
             }
             Some(Letto::Illeggibile) | None => {
-                metti_da_parte(&file).map_err(Error::other)?;
+                copia = Some(metti_da_parte(&file).map_err(Error::other)?);
                 XmpMeta::new().map_err(Error::other)?
             }
-            Some(_) => testo
-                .as_deref()
-                .and_then(|t| t.parse().ok())
-                .ok_or_else(|| Error::other("XMP illeggibile"))?,
+            Some(letto) => {
+                let testo = testo.as_deref().unwrap_or_default();
+                if let (Letto::Blocco { ricetta: c_e, .. }, Some(p)) = (letto, partenza)
+                    && c_e != salvabile(p)
+                    && c_e != salvabile(ricetta)
+                {
+                    copia = Some(tieni_copia(&file, testo)?);
+                }
+                testo.parse().map_err(Error::other)?
+            }
         },
     };
     XmpMeta::register_namespace(NS, "dodgeburn").map_err(Error::other)?;
@@ -327,7 +384,7 @@ pub fn salva_io(foto: &Path, ricetta: &Ricetta) -> std::io::Result<()> {
         let _ = fs::remove_file(&temp);
         return Err(e);
     }
-    Ok(())
+    Ok(copia)
 }
 
 #[cfg(test)]
@@ -695,6 +752,82 @@ mod prove {
             t,
             "file intatto"
         );
+    }
+
+    #[test]
+    fn una_versione_piu_nuova_con_cose_sconosciute_non_e_illeggibile() {
+        for (da, a) in [
+            ("Sovrapponi", "Sconosciuta"),
+            ("Radiale", "Poligono"),
+            ("\"quarti\":1", "\"quarti\":\"uno\""),
+        ] {
+            let d = cartella("sconosciute");
+            let foto = d.join("IMG.NEF");
+            salva(&foto, &con_tutto()).unwrap();
+            let t = fs::read_to_string(percorso(&foto))
+                .unwrap()
+                .replace("Versione>2<", "Versione>3<")
+                .replace("Versione=\"2\"", "Versione=\"3\"");
+            let e = |s: &str| s.replace('"', "&quot;");
+            let t = t.replace(&e(da), &e(a)).replace(da, a);
+            assert!(t.contains(a) || t.contains(&e(a)), "{t}");
+            fs::write(percorso(&foto), &t).unwrap();
+            // quello che si legge resta, il resto si salta
+            let Esito::PiuNuova(r) = apri(&foto).unwrap() else {
+                panic!("{a}: doveva essere di una versione più nuova");
+            };
+            assert_eq!(r.regolazioni, con_tutto().regolazioni);
+            assert_eq!(fs::read_to_string(percorso(&foto)).unwrap(), t, "intatto");
+        }
+    }
+
+    #[test]
+    fn spazi_prima_della_dichiarazione_non_fanno_riscrivere_il_file() {
+        let d = cartella("spazi");
+        let foto = d.join("IMG.NEF");
+        for inizio in ["\n", " ", "\u{feff}\n"] {
+            let testo = format!("{inizio}{}", di_darktable("rdf"));
+            fs::write(percorso(&foto), &testo).unwrap();
+            let Esito::Illeggibile { copia } = apri(&foto).unwrap() else {
+                panic!("{inizio:?}: passato per buono");
+            };
+            assert_eq!(fs::read_to_string(&copia).unwrap(), testo);
+            // anche trovato dal salvataggio va prima messo da parte
+            fs::write(percorso(&foto), &testo).unwrap();
+            salva(&foto, &ricetta()).unwrap();
+            assert!(
+                fs::read_dir(&d)
+                    .unwrap()
+                    .flatten()
+                    .any(|v| fs::read_to_string(v.path()).is_ok_and(|t| t == testo))
+            );
+        }
+    }
+
+    #[test]
+    fn un_file_di_soli_byte_zero_e_illeggibile() {
+        for testo in ["\0\0\0\0", "\0 \n\0"] {
+            assert!(matches!(analizza(testo), Letto::Illeggibile), "{testo:?}");
+        }
+    }
+
+    /// Con un nome al limite del file system il file accanto si scrive, la copia no.
+    #[cfg(unix)]
+    #[test]
+    fn se_la_copia_non_riesce_non_si_scrive() {
+        let d = cartella("copia");
+        let foto = d.join(format!("{}.NEF", "x".repeat(227)));
+        salva(&foto, &ricetta()).unwrap();
+        let prima = fs::read(percorso(&foto)).unwrap();
+        let mut altra = ricetta();
+        altra.regolazioni.ombre = -3.0;
+        // la partenza non è quella che sta nel file: servirebbe la copia
+        assert!(salva_io(&foto, &altra, Some(&Ricetta::default())).is_err());
+        assert_eq!(fs::read(percorso(&foto)).unwrap(), prima, "intatto");
+        // se invece il file è quello atteso, si scrive senza copie
+        assert_eq!(salva_io(&foto, &altra, Some(&ricetta())).unwrap(), None);
+        assert_eq!(apri(&foto).unwrap(), Esito::Letta(altra));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
     }
 
     #[test]
