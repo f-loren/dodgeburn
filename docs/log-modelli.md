@@ -16,3 +16,4 @@
 - 2026-12-27 · difetti dell'app dopo la descrizione dell'interfaccia (perdite di lavoro, striscia, comandi senza funzione) · livello 3 (Master e scrittori) → 3 · nessuna scalata · due giri di revisione, PR #33 · non misurato
 - 2026-12-27 · «Esporta…» dalla finestra: foglio, pillola, thread, Ferma, rifiuti sull'originale; foto dell'esportazione sulla GPU nel motore · livello 1 (Sonnet) → 1 · nessuna scalata · PR aperta · non misurato
 - 2026-12-27 · Tab dopo un cursore · livello 1 (Sonnet) → 1 · nessuna · PR aperta · non misurato
+- 2026-12-28 · «Esporta…»: VoiceOver non leggeva il rifiuto e l'avviso del foglio (trovato col collaudo sul Mac mini) · livello 1 (Sonnet) → 1 · nessuna · test prima rosso poi verde · non misurato
