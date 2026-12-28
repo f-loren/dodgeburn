@@ -4195,6 +4195,7 @@ mod prove {
         assert_eq!(g.get_nome(), "a.jpg");
         assert!(!g.get_si_puo());
         assert!(g.get_rifiuto().contains("originale"), "{}", g.get_rifiuto());
+        cursore(&ui, &g.get_rifiuto()); // VoiceOver deve leggerlo
         g.invoke_esporta();
         assert!(!s.esporta_in_corso(), "su un originale non si parte");
         // un altro originale, con un altro nome dello stesso file
@@ -4212,7 +4213,7 @@ mod prove {
         std::fs::write(d.join("nuova.jpg"), b"vecchio").unwrap();
         g.invoke_cambiato();
         assert!(g.get_si_puo() && g.get_sostituisce());
-        assert!(!g.get_richiamo().is_empty());
+        cursore(&ui, &g.get_richiamo());
         g.invoke_esporta();
         finita(&s);
         assert!(
