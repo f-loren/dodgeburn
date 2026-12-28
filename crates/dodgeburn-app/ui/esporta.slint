@@ -1,0 +1,272 @@
+// Schermata 07, Esporta (DESIGN.md §5): il foglio con i formati, il profilo, il lato lungo, i metadati, il nome e
+// la cartella; e la pillola di attesa che resta sopra la striscia mentre il file si scrive (DESIGN.md §4).
+import { Tema } from "tema.slint";
+import { Vetro, Icona, Cursore, Pulsante, Segmenti, MenuAComparsa, Parametro } from "componenti.slint";
+
+// Lo stato dell'esportazione: lo scrive e lo legge Rust (`esporta.rs`).
+export global Esportatore {
+    // c'è una foto vera da esportare e nessuna esportazione in corso
+    in property <bool> abilitato: false;
+    in property <string> titolo;
+    // 0 JPEG, 1 TIFF, 2 PNG
+    in-out property <int> formato: 0;
+    in property <Parametro> qualita: { etichetta: "Qualità", valore: 90, minimo: 1, massimo: 100, passo: 1, predefinito: 90, testo: "90" };
+    // 0 8 bit, 1 16 bit (TIFF e PNG)
+    in-out property <int> profondita: 0;
+    // 0 sRGB, 1 Display P3
+    in-out property <int> profilo: 0;
+    in-out property <int> lato: 0;
+    in property <[string]> voci-lato: ["Originale"];
+    // 0 mantieni, 1 togli
+    in-out property <int> metadati: 0;
+    in-out property <string> nome;
+    in property <string> cartella;
+    // le misure della foto che esce, e la riga sotto «Salva in»: un rifiuto (rosso) o una richiesta di conferma (ambra)
+    in property <string> misure;
+    in property <string> rifiuto;
+    in property <string> richiamo;
+    in property <bool> si-puo: false;
+    in property <bool> sostituisce: false;
+    // la pillola: vuota se non c'è; con `in-corso` ha il pulsante «Ferma», con `guasto` il motivo e «Chiudi»
+    in property <string> pillola;
+    in property <bool> in-corso: false;
+    in property <bool> guasto: false;
+    callback apri();
+    callback chiudi();
+    callback cambiato();
+    callback qualita-cambiata(float);
+    callback scegli-cartella();
+    callback esporta();
+    callback ferma();
+    callback chiudi-pillola();
+}
+
+component Riga inherits HorizontalLayout {
+    in property <string> etichetta;
+    spacing: 14px;
+    Text {
+        width: 96px;
+        text: root.etichetta;
+        color: Tema.testo-2;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    @children
+}
+
+// Il foglio: sta sopra tutta la finestra e ferma i clic; i tasti li ferma la finestra (Esc chiude, Invio esporta).
+export component FoglioEsporta inherits Rectangle {
+    background: Tema.velo-foglio;
+    accessible-role: groupbox;
+    accessible-label: Esportatore.titolo;
+    private property <image> freccia: @image-url("../assets/icone/chevron-down.svg");
+    private property <image> segno: @image-url("../assets/icone/check.svg");
+    init => { nome.focus(); nome.select-all(); }
+    TouchArea { scroll-event => { accept } }
+    Vetro {
+        pieno: true;
+        x: (parent.width - self.width) / 2;
+        y: max(Tema.distanza, (parent.height - self.height) / 2);
+        width: min(480px, parent.width - 2 * Tema.margine);
+        height: colonna.preferred-height;
+        colonna := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            Text {
+                text: Esportatore.titolo;
+                color: Tema.testo;
+                font-size: Tema.corpo-foglio;
+                font-weight: Tema.peso-titolo;
+                overflow: elide;
+                accessible-role: none;
+            }
+            Riga {
+                etichetta: "Formato";
+                Segmenti {
+                    voci: [{ testo: "JPEG" }, { testo: "TIFF" }, { testo: "PNG" }];
+                    scelta <=> Esportatore.formato;
+                    changed scelta => { Esportatore.cambiato(); }
+                }
+                Rectangle { }
+            }
+            if Esportatore.formato == 0: Cursore {
+                p: Esportatore.qualita;
+                cambiato(v) => { Esportatore.qualita-cambiata(v); }
+            }
+            if Esportatore.formato != 0: Riga {
+                etichetta: "Profondità";
+                Segmenti {
+                    voci: [{ testo: "8 bit" }, { testo: "16 bit" }];
+                    scelta <=> Esportatore.profondita;
+                    changed scelta => { Esportatore.cambiato(); }
+                }
+                Rectangle { }
+            }
+            Riga {
+                etichetta: "Profilo colore";
+                Segmenti {
+                    voci: [{ testo: "sRGB" }, { testo: "Display P3" }];
+                    scelta <=> Esportatore.profilo;
+                    changed scelta => { Esportatore.cambiato(); }
+                }
+                Rectangle { }
+            }
+            Riga {
+                etichetta: "Lato lungo";
+                MenuAComparsa {
+                    nome: "Lato lungo";
+                    testo: Esportatore.voci-lato[Esportatore.lato];
+                    voci: Esportatore.voci-lato;
+                    scelta: Esportatore.lato;
+                    freccia: root.freccia;
+                    segno: root.segno;
+                    scelta-fatta(i) => { Esportatore.lato = i; Esportatore.cambiato(); }
+                }
+            }
+            Riga {
+                etichetta: "Metadati";
+                Segmenti {
+                    voci: [{ testo: "Mantieni" }, { testo: "Togli" }];
+                    scelta <=> Esportatore.metadati;
+                    changed scelta => { Esportatore.cambiato(); }
+                }
+                Rectangle { }
+            }
+            Riga {
+                etichetta: "Nome";
+                Rectangle {
+                    height: Tema.riga + 4px;
+                    border-radius: Tema.r-controllo;
+                    background: Tema.campo;
+                    border-width: nome.has-focus ? 2px : 0px;
+                    border-color: Tema.accento-linea;
+                    nome := TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        text <=> Esportatore.nome;
+                        single-line: true;
+                        font-size: Tema.corpo;
+                        color: Tema.testo;
+                        vertical-alignment: center;
+                        selection-background-color: Tema.accento;
+                        selection-foreground-color: Tema.su-accento;
+                        accessible-label: "Nome del file";
+                        edited => { Esportatore.cambiato(); }
+                    }
+                }
+            }
+            Riga {
+                etichetta: "Salva in";
+                spacing: 8px;
+                Rectangle {
+                    height: Tema.riga + 4px;
+                    border-radius: Tema.r-controllo;
+                    background: Tema.campo;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        Icona { icona: @image-url("../assets/icone/folder.svg"); y: (parent.height - self.height) / 2; }
+                        Text {
+                            text: Esportatore.cartella;
+                            color: Tema.testo;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+                Pulsante {
+                    testo: "Scegli…";
+                    premuto => { Esportatore.scegli-cartella(); }
+                }
+            }
+            // il rifiuto o la richiesta di conferma, sotto «Salva in»
+            if Esportatore.rifiuto != "" || Esportatore.richiamo != "": Riga {
+                etichetta: "";
+                Text {
+                    text: Esportatore.rifiuto != "" ? Esportatore.rifiuto : Esportatore.richiamo;
+                    color: Esportatore.rifiuto != "" ? Tema.errore : Tema.avviso;
+                    font-size: Tema.corpo-s;
+                    wrap: word-wrap;
+                }
+            }
+            Rectangle { height: 1px; background: Tema.giunto; }
+            HorizontalLayout {
+                spacing: Tema.distanza;
+                Text {
+                    text: Esportatore.misure;
+                    color: Tema.testo-2;
+                    vertical-alignment: center;
+                    accessible-label: "Misure della foto esportata: " + self.text;
+                }
+                Rectangle { }
+                Text {
+                    text: "L'originale non viene modificato";
+                    color: Tema.testo-2;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: Tema.distanza;
+                Pulsante { testo: "Annulla"; stile: 2; premuto => { Esportatore.chiudi(); } }
+                Pulsante {
+                    testo: Esportatore.sostituisce ? "Sostituisci" : "Esporta";
+                    stile: 1;
+                    abilitato: Esportatore.si-puo;
+                    premuto => { Esportatore.esporta(); }
+                }
+            }
+        }
+    }
+}
+
+// La pillola di attesa (DESIGN.md §4): indicatore, forma neutra, «Ferma»; non blocca niente. Dopo la fine dice com'è
+// andata e si toglie da sola; un guasto resta finché non si chiude.
+export component PillolaEsporta inherits Vetro {
+    pieno: true;
+    border-radius: self.height / 2;
+    height: 40px;
+    in property <length> massimo: 600px;
+    width: min(riga.preferred-width, root.massimo);
+    accessible-role: groupbox;
+    accessible-label: Esportatore.pillola;
+    riga := HorizontalLayout {
+        padding-left: 16px;
+        padding-right: Esportatore.in-corso || Esportatore.guasto ? 6px : 16px;
+        spacing: 10px;
+        if Esportatore.in-corso: Icona {
+            icona: @image-url("../assets/icone/loader-circle.svg");
+            colore: Tema.testo;
+            y: (parent.height - self.height) / 2;
+            transform-rotation: Math.mod(animation-tick() / 1ms * 0.36, 360) * 1deg;
+        }
+        if Esportatore.guasto: Icona {
+            icona: @image-url("../assets/icone/triangle-alert.svg");
+            colore: Tema.errore;
+            y: (parent.height - self.height) / 2;
+        }
+        Text {
+            text: Esportatore.pillola;
+            color: Tema.testo;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+        if Esportatore.in-corso: Pulsante {
+            testo: "Ferma";
+            stile: 2;
+            y: (parent.height - self.height) / 2;
+            premuto => { Esportatore.ferma(); }
+        }
+        if Esportatore.guasto: Pulsante {
+            testo: "Chiudi";
+            stile: 2;
+            y: (parent.height - self.height) / 2;
+            premuto => { Esportatore.chiudi-pillola(); }
+        }
+    }
+}
